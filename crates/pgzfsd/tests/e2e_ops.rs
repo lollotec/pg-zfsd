@@ -15,7 +15,7 @@ use pgzfsd::zfs::fake::FakeZfs;
 use pgzfsd::zfs::Zfs;
 use pgzfsd::Error;
 
-type D = Daemon<FakeZfs>;
+type D = Daemon<FlakyZfs>;
 
 /// A daemon over FakeZfs in a fresh temp root, listening on 127.0.0.1 with ports
 /// `port_start..port_start+9`. `extra` holds extra top-level keys; `tables` replaces the
@@ -67,7 +67,7 @@ end = {port_end}
         };
         let text = text + tables;
         let cfg = Config::parse(&text).unwrap();
-        let zfs = FakeZfs::open(root.path().join("z")).unwrap();
+        let zfs = FlakyZfs::new(FakeZfs::open(root.path().join("z")).unwrap());
         let daemon = Arc::new(Daemon::open(cfg, zfs).await.unwrap());
         Env { root, daemon, port_start }
     }
@@ -78,6 +78,11 @@ end = {port_end}
 
     /// Build a custom-format dump `file` in the import dir from `sql` run in a scratch cluster.
     async fn make_dump(&self, file: &str, sql: &str) {
+        self.make_dump_as(file, sql, "c").await
+    }
+
+    /// Like [`Env::make_dump`] with a `pg_dump --format` (`c` custom, `d` directory).
+    async fn make_dump_as(&self, file: &str, sql: &str, format: &str) {
         let src = cluster(&self.root.path().join(format!("src-{file}")));
         prepare(&src);
         src.initdb(&initdb_opts()).await.unwrap();
@@ -86,8 +91,8 @@ end = {port_end}
         src.connect(5432, "postgres").await.unwrap().batch_execute("CREATE DATABASE shop").await.unwrap();
         src.connect(5432, "shop").await.unwrap().batch_execute(sql).await.unwrap();
         let mut cmd = src.user.command(src.bins.tool("pg_dump"), &src.layout.root);
-        cmd.arg("--host").arg(src.layout.run_dir()).args(["--port=5432", "--username=postgres", "-Fc", "-f"])
-            .arg(self.imports().join(file)).arg("shop");
+        cmd.arg("--host").arg(src.layout.run_dir()).args(["--port=5432", "--username=postgres"])
+            .arg(format!("--format={format}")).arg("-f").arg(self.imports().join(file)).arg("shop");
         pgzfsd::pg::runas::run(cmd, "pg_dump", TIMEOUT).await.unwrap();
         stop(&src).await;
         std::fs::remove_dir_all(&src.layout.root).unwrap();
@@ -156,7 +161,7 @@ async fn import_provision_destroy_lifecycle() {
     let job = d.state.import_job(started.job_id).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Succeeded);
     let job_log = std::fs::read_to_string(&job.log_path).unwrap();
-    assert!(job_log.contains("template published") && job_log.contains("creating extension pgcrypto"), "{job_log}");
+    assert!(job_log.contains("template published") && job_log.contains("creating extensions {\"pgcrypto\"}"), "{job_log}");
     assert_eq!(d.zfs.prop(&t.dataset, "readonly").await.as_deref(), Some("on"));
     let template_mp = d.zfs.mountpoint(&t.dataset).await.unwrap();
     assert!(!template_mp.join("log/postgres.log").exists(), "import server log left in the template");
@@ -327,4 +332,106 @@ async fn failed_start_leaves_nothing_behind() {
     env.assert_no_servers();
     // The template is still intact for the next attempt.
     assert!(d.zfs.clones_of(&d.state.head("app").unwrap().unwrap().snapshot).await.unwrap().is_empty());
+}
+
+/// A directory-format dump (the format parallel pg_dump writes) whose extension lives in its own
+/// schema: the schema is restored first, owned by the app role, and the extension lands in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_dump_with_extension_in_its_own_schema() {
+    let env = Env::new(16500, r#"template_extensions = ["pgcrypto"]
+import_jobs = 3"#, "").await;
+    let d = &env.daemon;
+    env.make_dump_as(
+        "shopdir",
+        "CREATE SCHEMA ext;
+         CREATE EXTENSION pgcrypto SCHEMA ext;
+         CREATE SCHEMA shop;
+         COMMENT ON SCHEMA shop IS 'the shop';
+         CREATE TABLE shop.items (id int PRIMARY KEY, h bytea DEFAULT ext.digest('x', 'sha256'));
+         INSERT INTO shop.items (id) SELECT g FROM generate_series(1, 100) g;
+         CREATE TABLE shop.orders (id int PRIMARY KEY, item int REFERENCES shop.items);
+         INSERT INTO shop.orders SELECT g, g FROM generate_series(1, 50) g;",
+        "d",
+    )
+    .await;
+    assert!(env.imports().join("shopdir").is_dir());
+    env.import("app", "shopdir").await.unwrap();
+
+    let inst = d.provision(&req(Some("x"))).await.unwrap();
+    let c = connect(&inst.database_url).await.unwrap();
+    let row = c
+        .query_one(
+            "SELECT (SELECT count(*) FROM shop.orders),
+                    (SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname = 'shop'),
+                    (SELECT extnamespace::regnamespace::text FROM pg_extension WHERE extname = 'pgcrypto'),
+                    obj_description('shop'::regnamespace)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 50);
+    assert_eq!(row.get::<_, String>(1), "app");
+    assert_eq!(row.get::<_, String>(2), "ext");
+    assert_eq!(row.get::<_, String>(3), "the shop");
+    let len: i32 = c.query_one("INSERT INTO shop.items (id) VALUES (101) RETURNING length(h)", &[]).await.unwrap().get(0);
+    assert_eq!(len, 32);
+    drop(c);
+    d.destroy("x").await.unwrap();
+}
+
+/// If undoing a failed provision fails too, the row stays (as `failed`) so destroy can finish
+/// the job; deleting it would strand a dataset no command could reach.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_cleanup_keeps_the_row_for_destroy() {
+    let env = Env::new(16600, "", "[instance_profile]\nshared_buffers = \"bogus\"\n").await;
+    let d = &env.daemon;
+    env.make_dump("v2.dump", SHOP_V2).await;
+    env.import("app", "v2.dump").await.unwrap();
+
+    d.zfs.set_fail_destroy(true);
+    assert!(d.provision(&req(Some("a"))).await.is_err());
+    let row = d.state.instance("a").unwrap().expect("row kept");
+    assert_eq!(row.status, InstanceStatus::Failed);
+    assert!(row.error.as_deref().unwrap().contains("cleanup failed"), "{:?}", row.error);
+    assert!(env.datasets("instances").await.contains(&d.instance_dataset("a")));
+    // The name stays taken until the leftovers are gone.
+    assert!(matches!(d.provision(&req(Some("a"))).await, Err(Error::InstanceExists(_))));
+
+    // Destroy fails while the fault lasts, keeping the row; then succeeds.
+    assert!(d.destroy("a").await.is_err());
+    assert_eq!(d.state.instance("a").unwrap().unwrap().status, InstanceStatus::Destroying);
+    d.zfs.set_fail_destroy(false);
+    d.destroy("a").await.unwrap();
+    assert!(d.state.instance("a").unwrap().is_none());
+    assert!(env.datasets("instances").await.is_empty());
+    env.assert_no_servers();
+}
+
+/// Destroy finishes the job whatever state a crash left: a dataset already gone, or a row
+/// still marked `provisioning`.
+#[tokio::test(flavor = "multi_thread")]
+async fn destroy_is_idempotent_over_leftovers() {
+    let env = Env::new(16700, "", "").await;
+    let d = &env.daemon;
+    env.make_dump("v2.dump", SHOP_V2).await;
+    env.import("app", "v2.dump").await.unwrap();
+
+    // Dataset destroyed behind the daemon's back.
+    let a = d.provision(&req(Some("a"))).await.unwrap();
+    let ds = d.instance_dataset("a");
+    let cluster = d.cluster_at(&d.zfs.mountpoint(&ds).await.unwrap());
+    cluster.stop(pgzfsd::pg::cluster::StopMode::Fast, TIMEOUT).await.unwrap();
+    d.zfs.destroy_recursive(&ds).await.unwrap();
+    d.destroy("a").await.unwrap();
+    assert!(d.state.instance("a").unwrap().is_none());
+
+    // A row left in `provisioning`, with its server still running.
+    let b = d.provision(&req(Some("b"))).await.unwrap();
+    d.state.set_instance_status("b", InstanceStatus::Provisioning, None).unwrap();
+    d.destroy("b").await.unwrap();
+    assert!(d.state.instance("b").unwrap().is_none());
+    assert!(connect(&b.database_url).await.is_err());
+    assert!(env.datasets("instances").await.is_empty());
+    env.assert_no_servers();
+    let _ = a;
 }

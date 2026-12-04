@@ -352,6 +352,15 @@ impl Cluster {
         String::from_utf8(out.stdout).map_err(|_| Error::Postgres("pg_restore --list output is not UTF-8".into()))
     }
 
+    /// Render the entries selected by `list` to SQL (`pg_restore -f - -L <list>`), without
+    /// connecting to a server.
+    pub async fn restore_sql(&self, dump: &Path, list: &Path) -> Result<String> {
+        let mut cmd = self.user.command(self.bins.tool("pg_restore"), &self.layout.root);
+        cmd.args(["--file=-", "--no-owner", "--no-privileges"]).arg("--use-list").arg(list).arg(dump);
+        let out = runas::run(cmd, "pg_restore --file=-", Duration::from_secs(300)).await?;
+        String::from_utf8(out.stdout).map_err(|_| Error::Postgres("pg_restore output is not UTF-8".into()))
+    }
+
     /// The "Database cluster state" reported by `pg_controldata`, e.g. `shut down` after a clean
     /// shutdown or `in production` while running (or after a crash).
     pub async fn control_state(&self) -> Result<String> {

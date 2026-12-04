@@ -75,16 +75,21 @@ ZFS user properties tag every managed dataset: `pgzfsd:kind=template|instance`, 
 
 All operations are idempotent and run under a per-instance async mutex (or per template name, for imports). A global semaphore caps concurrent provisions, and imports run one at a time by default.
 
+Operations are **not cancel-safe**: if a `provision` or `destroy` future is dropped part-way, it stops at an await, releases its lock, and leaves a half-done row for reconciliation. The HTTP handlers (M4) therefore run each operation in a spawned task rather than in the request future, so a client disconnecting can't abort it.
+
 ### Import (async job)
 1. Validate the name and canonicalize the dump path. In one transaction, insert the `templates` row (status `importing`) and its `import_jobs` row. The job then runs in the background, one import at a time overall and per template name; it logs to `state_dir/logs/import-<job>.log`.
 2. `zfs create templates/<tid>` with tags, then the fix-up step (`conf/`, `run/`, `log/`).
 3. **Read the dump's table of contents** (`pg_restore --list`, as the OS user). This fails fast on unreadable dumps, for example from a newer `pg_dump` or not readable by `postgres`. It also yields the extensions the dump creates (`EXTENSION - <name>` entries). If any is missing from `template_extensions`, the import fails: the operator decides which extensions run as superuser.
 4. Run `initdb -D pgdata -U postgres --auth-local=peer --auth-host=scram-sha-256` with the configured `template_encoding` and `template_locale`.
 5. Start Postgres with `listen_addresses=''` (socket only), using import-tuned `-c` flags: `fsync=off`, `wal_level=minimal`, `max_wal_senders=0`, `autovacuum=off`, a large `maintenance_work_mem`.
-6. Create the app role and database (owned by the role). As superuser, create every extension the dump needs plus those in `template_extensions`.
-7. Restore with `pg_restore --no-owner --no-privileges --role=<app> -j N --exit-on-error --use-list=<list>`.
-   - The list is the TOC **without its `EXTENSION` and `COMMENT - EXTENSION` entries**. Restoring as the app role, `COMMENT ON EXTENSION` fails ("must be owner of extension") for extensions the superuser created, which would fail every import that uses one; the daemon has already created them.
+6. Create the app role and database (owned by the role).
+7. Restore in **three passes**, each `pg_restore --no-owner --no-privileges --exit-on-error --use-list=<list>` from a subset of the TOC. The app role can't create untrusted extensions, nor run `COMMENT ON EXTENSION` on one the superuser created ("must be owner of extension"); a single restore as the app role would fail every dump that uses an extension.
+   1. The dump's `SCHEMA` entries, as the app role (`--role=<app>`), so it owns them.
+   2. The dump's `EXTENSION` entries, as superuser. They are rendered with `pg_restore --file=-`, and only the `CREATE EXTENSION ... WITH SCHEMA ...` statements are run, one per required extension. The rest of that script is session settings and, since recent minor releases, psql meta-commands (`\restrict`) a server can't execute. This keeps each extension in the schema the dump put it in, which pass 1 created. Allowed extensions the dump doesn't create are then created in the default schema.
+   3. Everything else except comments on extensions, as the app role, with `-j import_jobs`.
    - **Any restore error fails the import.** The global `allow_restore_errors` setting drops `--exit-on-error`; the errors are then written to the job log.
+   - **Known limitation:** objects that reference roles other than the app role (for example row-level security policies `TO some_role`, or grants, which `--no-privileges` drops anyway) fail to restore, since only the app role exists. `post_restore_sql` runs too late to create such roles.
 8. Run the `post_restore_sql` files (for example anonymisation) as superuser in the app database. A failing hook fails the import.
 9. `ANALYZE`, `CHECKPOINT`, then `pg_ctl stop -m fast`. `pg_controldata` must then report `shut down`: a **clean shutdown**, so clones need no crash recovery. The import's server log moves into the job log, so it isn't copied into every clone.
 10. Take `zfs snapshot templates/<tid>@ready` and set `readonly=on`.
@@ -103,7 +108,7 @@ The source is a server-local path. It is **canonicalized** (symlinks and `..` re
 6. Connect through the socket as `postgres` (peer auth) and run `ALTER ROLE <app> PASSWORD '<verifier>'` with a SCRAM-SHA-256 verifier computed by the daemon, so the plaintext password never reaches the server or its logs.
 7. Mark the instance `ready` and return `{name, port, database_url, template, expires_at}`.
 
-On failure, steps 3–6 undo only what they created (stop the server, destroy the clone) and the row is deleted. If the clone itself fails, for example because a dataset of that name already exists without a row, nothing is destroyed: that dataset isn't this attempt's to remove.
+On failure, steps 3–6 undo only what they created (stop the server, destroy the clone) and the row is deleted. If the clone itself fails, for example because a dataset of that name already exists without a row, nothing is destroyed: that dataset isn't this attempt's to remove. If undoing fails too (say the dataset is busy), the row is **kept** as `failed` with both errors, so `destroy` can retry the cleanup: deleting it would strand a dataset that no command could reach, and leave its name unusable.
 
 ### Refresh (`mode = latest | origin`)
 1. Take the instance lock. Set status `refreshing` and set `pending_source` to the target template id: `template_heads[name]` or `origin_template_id`. The clone is taken from that template's `@ready` snapshot.

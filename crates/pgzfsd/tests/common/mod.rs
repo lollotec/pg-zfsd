@@ -130,3 +130,60 @@ pub fn stop_all_under(root: &Path) {
             .status();
     }
 }
+
+/// FakeZfs whose `destroy_recursive` can be made to fail, to exercise cleanup-failure paths.
+#[derive(Debug, Clone)]
+pub struct FlakyZfs {
+    pub inner: pgzfsd::zfs::fake::FakeZfs,
+    pub fail_destroy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FlakyZfs {
+    pub fn new(inner: pgzfsd::zfs::fake::FakeZfs) -> Self {
+        Self { inner, fail_destroy: Default::default() }
+    }
+
+    pub fn set_fail_destroy(&self, fail: bool) {
+        self.fail_destroy.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl std::ops::Deref for FlakyZfs {
+    type Target = pgzfsd::zfs::fake::FakeZfs;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl pgzfsd::zfs::Zfs for FlakyZfs {
+    async fn create(&self, d: &str, p: &std::collections::BTreeMap<String, String>) -> pgzfsd::Result<()> {
+        self.inner.create(d, p).await
+    }
+    async fn snapshot(&self, s: &str) -> pgzfsd::Result<()> {
+        self.inner.snapshot(s).await
+    }
+    async fn clone_snapshot(&self, s: &str, t: &str, p: &std::collections::BTreeMap<String, String>) -> pgzfsd::Result<()> {
+        self.inner.clone_snapshot(s, t, p).await
+    }
+    async fn destroy_recursive(&self, d: &str) -> pgzfsd::Result<()> {
+        if self.fail_destroy.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(pgzfsd::Error::Zfs(format!("cannot destroy '{d}': injected failure")));
+        }
+        self.inner.destroy_recursive(d).await
+    }
+    async fn set(&self, d: &str, p: &str, v: &str) -> pgzfsd::Result<()> {
+        self.inner.set(d, p, v).await
+    }
+    async fn mount(&self, d: &str) -> pgzfsd::Result<()> {
+        self.inner.mount(d).await
+    }
+    async fn list(&self, r: &str) -> pgzfsd::Result<Vec<pgzfsd::zfs::DatasetInfo>> {
+        self.inner.list(r).await
+    }
+    async fn clones_of(&self, s: &str) -> pgzfsd::Result<Vec<String>> {
+        self.inner.clones_of(s).await
+    }
+    async fn mountpoint(&self, d: &str) -> pgzfsd::Result<PathBuf> {
+        self.inner.mountpoint(d).await
+    }
+}

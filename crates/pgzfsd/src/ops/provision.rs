@@ -64,19 +64,29 @@ impl<Z: Zfs> Daemon<Z> {
         unreachable!("the last attempt returns")
     }
 
-    /// Clone and start a freshly inserted `provisioning` row; on failure, delete the row.
-    /// The caller holds the instance lock.
+    /// Clone and start a freshly inserted `provisioning` row. On failure the row is deleted if
+    /// everything was cleaned up; otherwise it is kept as `failed`, so `destroy` can retry the
+    /// cleanup (deleting it would strand a dataset no command could reach). The caller holds the
+    /// instance lock.
     async fn finish_provision(&self, inst: InstanceRecord) -> Result<Provisioned> {
         let template = self
             .state
             .template(inst.template_id)?
             .ok_or_else(|| Error::State(format!("template {} vanished", inst.template_id)))?;
         tracing::info!(instance = %inst.name, template = %template.id, port = inst.port, "provisioning");
-        if let Err(e) = self.clone_and_start(&inst, &template).await {
-            if let Err(de) = self.state.delete_instance(&inst.name) {
-                tracing::error!(instance = %inst.name, error = %de, "could not delete row of failed provision");
+        if let Err(failure) = self.clone_and_start(&inst, &template).await {
+            let recorded = match &failure.cleanup_error {
+                None => self.state.delete_instance(&inst.name).map(drop),
+                Some(ce) => self.state.set_instance_status(
+                    &inst.name,
+                    InstanceStatus::Failed,
+                    Some(&format!("provision failed: {}; cleanup failed: {ce}", failure.error)),
+                ),
+            };
+            if let Err(se) = recorded {
+                tracing::error!(instance = %inst.name, error = %se, "could not record failed provision");
             }
-            return Err(e);
+            return Err(failure.error);
         }
         self.state.set_instance_status(&inst.name, InstanceStatus::Ready, None)?;
         let instance = self.state.instance(&inst.name)?.expect("row exists under our lock");

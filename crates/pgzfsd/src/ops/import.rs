@@ -1,10 +1,11 @@
 //! Template import job (DESIGN.md §4 Import).
 //!
 //! create dataset → prepare → read the dump's TOC (fail fast; check extensions) → initdb →
-//! socket-only start → app role and database → extensions as superuser → `pg_restore` from the
-//! TOC minus extension entries → post-restore SQL → ANALYZE → CHECKPOINT → clean stop (verified
-//! with `pg_controldata`) → snapshot `@ready` → `readonly=on` → one transaction: status `ready`
-//! plus the `template_heads` flip. Any failure stops the server, destroys the dataset, and marks
+//! socket-only start → app role and database → restore in three passes (schemas as the app role,
+//! the dump's extensions as superuser, then the rest as the app role; see [`crate::pg::toc`]) →
+//! post-restore SQL → ANALYZE → CHECKPOINT → clean stop (verified with `pg_controldata`) →
+//! snapshot `@ready` → `readonly=on` → one transaction: status `ready` plus the
+//! `template_heads` flip. Any failure stops the server, destroys the dataset, and marks
 //! the template and its job failed.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -180,33 +181,60 @@ impl<Z: Zfs + 'static> Daemon<Z> {
             .batch_execute(&format!("CREATE DATABASE {} OWNER {role}", quote_ident(&self.cfg.app_database)))
             .await?;
         let db = cluster.connect(IMPORT_PORT, &self.cfg.app_database).await?;
-        for ext in required.union(&allowed) {
+        let restore_opts = |list: PathBuf, jobs: u32| RestoreOptions {
+            port: IMPORT_PORT,
+            database: self.cfg.app_database.clone(),
+            role: self.cfg.app_role.clone(),
+            jobs,
+            allow_errors: self.cfg.allow_restore_errors,
+            list: Some(list),
+            timeout: Duration::from_secs(self.cfg.import_timeout_secs),
+        };
+
+        // Pass 1: the dump's schemas, owned by the app role.
+        let schemas = toc::schema_entries(&toc_text);
+        if toc::has_entries(&schemas) {
+            log.line("restoring schemas");
+            let list = self.write_restore_list(&cluster, "schemas.list", &schemas)?;
+            let restored = cluster.restore(&job.dump, &restore_opts(list.clone(), 1)).await;
+            let _ = std::fs::remove_file(&list);
+            self.log_restore_warnings(log, restored?);
+        }
+
+        // Pass 2: the dump's extensions, as superuser, in the schemas the dump chose; then any
+        // other allowed extension.
+        let extensions = toc::extension_entries(&toc_text);
+        if toc::has_entries(&extensions) {
+            log.line(&format!("creating extensions {required:?}"));
+            let list = self.write_restore_list(&cluster, "extensions.list", &extensions)?;
+            let sql = cluster.restore_sql(&job.dump, &list).await;
+            let _ = std::fs::remove_file(&list);
+            let statements = toc::create_extension_statements(&sql?);
+            if statements.len() != required.len() {
+                return Err(Error::DumpRejected(format!(
+                    "expected {} CREATE EXTENSION statements for {required:?}, found {statements:?}",
+                    required.len()
+                )));
+            }
+            for statement in statements {
+                db.batch_execute(&statement)
+                    .await
+                    .map_err(|e| Error::DumpRejected(format!("{statement} failed: {}", Error::from(e))))?;
+            }
+        }
+        for ext in allowed.difference(&required) {
             log.line(&format!("creating extension {ext}"));
             db.batch_execute(&format!("CREATE EXTENSION IF NOT EXISTS {} CASCADE", quote_ident(ext)))
                 .await
                 .map_err(|e| Error::DumpRejected(format!("creating extension {ext}: {}", Error::from(e))))?;
         }
 
+        // Pass 3: everything else.
         log.line("restoring");
-        let list = self.write_restore_list(&cluster, &toc_text)?;
-        let restored = cluster
-            .restore(
-                &job.dump,
-                &RestoreOptions {
-                    port: IMPORT_PORT,
-                    database: self.cfg.app_database.clone(),
-                    role: self.cfg.app_role.clone(),
-                    jobs: self.cfg.import_jobs,
-                    allow_errors: self.cfg.allow_restore_errors,
-                    list: Some(list.clone()),
-                    timeout: Duration::from_secs(self.cfg.import_timeout_secs),
-                },
-            )
-            .await;
+        let list = self.write_restore_list(&cluster, "restore.list", &toc::main_entries(&toc_text))?;
+        let restored = cluster.restore(&job.dump, &restore_opts(list.clone(), self.cfg.import_jobs)).await;
         let _ = std::fs::remove_file(&list);
-        for warning in restored? {
-            log.line(&format!("restore error (allowed): {warning}"));
-        }
+        self.log_restore_warnings(log, restored?);
 
         for file in &self.cfg.post_restore_sql {
             log.line(&format!("running {}", file.display()));
@@ -238,10 +266,16 @@ impl<Z: Zfs + 'static> Daemon<Z> {
         self.state.publish_template(job.template_id, self.now())
     }
 
-    /// The TOC without extension entries, as a file the OS user can read.
-    fn write_restore_list(&self, cluster: &Cluster, toc_text: &str) -> Result<PathBuf> {
-        let path = cluster.layout.log_dir().join("restore.list");
-        std::fs::write(&path, toc::without_extension_entries(toc_text))?;
+    fn log_restore_warnings(&self, log: &ImportLog, warnings: Vec<String>) {
+        for warning in warnings {
+            log.line(&format!("restore error (allowed): {warning}"));
+        }
+    }
+
+    /// A `pg_restore -L` list as a file the OS user can read.
+    fn write_restore_list(&self, cluster: &Cluster, name: &str, list: &str) -> Result<PathBuf> {
+        let path = cluster.layout.log_dir().join(name);
+        std::fs::write(&path, list)?;
         self.user.chown(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         Ok(path)

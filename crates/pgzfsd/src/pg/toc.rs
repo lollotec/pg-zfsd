@@ -1,9 +1,13 @@
 //! Reading and filtering a dump's table of contents (`pg_restore -l`) (DESIGN.md §4 Import).
 //!
-//! Restoring as the app role (`--role=<app>`) cannot run `COMMENT ON EXTENSION` for an extension
-//! the superuser created ("must be owner of extension"), and cannot create untrusted extensions.
-//! So the daemon creates the extensions a dump needs itself, as superuser, and restores from a
-//! TOC list without the `EXTENSION` and `COMMENT - EXTENSION` entries.
+//! Restoring as the app role (`--role=<app>`) cannot create untrusted extensions, nor run
+//! `COMMENT ON EXTENSION` for one the superuser created ("must be owner of extension"). So an
+//! import restores in three passes, each from a `pg_restore -L` list:
+//!
+//! 1. [`schema_entries`], as the app role, so the app role owns the dump's schemas.
+//! 2. [`extension_entries`], rendered to SQL (`CREATE EXTENSION ... WITH SCHEMA ...`) and run as
+//!    superuser. This keeps extensions in the schemas the dump put them in, which now exist.
+//! 3. [`main_entries`], everything else except comments on extensions, as the app role.
 
 use std::collections::BTreeSet;
 
@@ -19,13 +23,45 @@ pub fn required_extensions(toc: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The TOC without extension entries and comments on extensions, for `pg_restore -L`.
-pub fn without_extension_entries(toc: &str) -> String {
+/// Pass 1: the `SCHEMA` entries.
+pub fn schema_entries(toc: &str) -> String {
+    select(toc, |tag| tag.starts_with("SCHEMA - "))
+}
+
+/// Pass 2: the `EXTENSION` entries.
+pub fn extension_entries(toc: &str) -> String {
+    select(toc, |tag| tag.starts_with("EXTENSION - "))
+}
+
+/// Pass 3: everything not restored by passes 1 and 2, minus comments on extensions.
+pub fn main_entries(toc: &str) -> String {
+    select(toc, |tag| {
+        !(tag.starts_with("SCHEMA - ") || tag.starts_with("EXTENSION - ") || tag.starts_with("COMMENT - EXTENSION "))
+    })
+}
+
+/// The `CREATE EXTENSION ...;` statements from `pg_restore --file=-` output for the
+/// [`extension_entries`] list. Only these are run, not the whole script, which also contains
+/// session settings and, in recent releases, psql meta-commands (`\restrict`) that a server
+/// can't execute.
+pub fn create_extension_statements(sql: &str) -> Vec<String> {
+    sql.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("CREATE EXTENSION ") && l.ends_with(';'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a list from [`select`] contains any entry (not just header comments).
+pub fn has_entries(list: &str) -> bool {
+    list.lines().any(|l| entry_tag(l).is_some())
+}
+
+/// Entry lines whose tag satisfies `keep`, plus all comment lines (pg_restore ignores those).
+fn select(toc: &str, keep: impl Fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(toc.len());
     for line in toc.lines() {
-        let skip = entry_tag(line)
-            .is_some_and(|tag| tag.starts_with("EXTENSION - ") || tag.starts_with("COMMENT - EXTENSION "));
-        if !skip {
+        if entry_tag(line).is_none_or(&keep) {
             out.push_str(line);
             out.push('\n');
         }
@@ -64,7 +100,9 @@ mod tests {
 3506; 0 0 COMMENT - EXTENSION \"uuid-ossp\" \n\
 240; 1255 16480 FUNCTION public n_items() postgres\n\
 218; 1259 16470 TABLE public items postgres\n\
-3507; 0 0 COMMENT public TABLE items postgres\n";
+3507; 0 0 COMMENT public TABLE items postgres\n\
+6; 2615 16400 SCHEMA - ext postgres\n\
+3508; 0 0 COMMENT - SCHEMA ext postgres\n";
 
     #[test]
     fn finds_required_extensions() {
@@ -73,19 +111,55 @@ mod tests {
         assert!(required_extensions("5; 3079 1 EXTENSION - plpgsql \n").is_empty());
     }
 
-    #[test]
-    fn filters_only_extension_entries() {
-        let filtered = without_extension_entries(TOC);
-        assert!(!filtered.contains("EXTENSION"), "{filtered}");
-        for kept in ["FUNCTION public n_items()", "TABLE public items", "COMMENT public TABLE items", "; Archive created"] {
-            assert!(filtered.contains(kept), "{kept} missing");
-        }
+    fn entries(list: &str) -> Vec<&str> {
+        list.lines().filter(|l| entry_tag(l).is_some()).collect()
     }
 
     #[test]
-    fn object_names_containing_extension_are_kept() {
+    fn passes_partition_the_toc() {
+        assert_eq!(entries(&schema_entries(TOC)), ["6; 2615 16400 SCHEMA - ext postgres"]);
+        assert_eq!(entries(&extension_entries(TOC)).len(), 3);
+        let main = main_entries(TOC);
+        assert!(!main.contains("EXTENSION") && !main.contains("SCHEMA - ext"), "{main}");
+        for kept in ["FUNCTION public n_items()", "TABLE public items", "COMMENT public TABLE items", "COMMENT - SCHEMA ext", "; Archive created"] {
+            assert!(main.contains(kept), "{kept} missing");
+        }
+        // Every entry is in exactly one pass, except comments on extensions, which none restore.
+        let total = entries(TOC).len();
+        let comments_on_extensions = 3;
+        assert_eq!(
+            entries(&schema_entries(TOC)).len() + entries(&extension_entries(TOC)).len() + entries(&main).len(),
+            total - comments_on_extensions
+        );
+        assert!(has_entries(&main) && !has_entries(&schema_entries(";\n; header\n")));
+    }
+
+    #[test]
+    fn extracts_create_extension_statements() {
+        // `pg_restore --file=-` output from PostgreSQL 16.15.
+        let sql = "\\restrict nPenslVBhbmQkZgONORsdmu9pqNX0nqrsTiHCog3gdhIZFxI1tdQ\n\
+SET statement_timeout = 0;\n\
+SELECT pg_catalog.set_config('search_path', '', false);\n\
+--\n\
+-- Name: pgcrypto; Type: EXTENSION; Schema: -; Owner: -\n\
+--\n\
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA ext;\n\
+CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" WITH SCHEMA public;\n\
+\\unrestrict nPenslVBhbmQkZgONORsdmu9pqNX0nqrsTiHCog3gdhIZFxI1tdQ\n";
+        assert_eq!(
+            create_extension_statements(sql),
+            [
+                "CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA ext;",
+                "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" WITH SCHEMA public;"
+            ]
+        );
+    }
+
+    #[test]
+    fn object_names_containing_keywords_are_kept() {
         let toc = "9; 1259 1 TABLE public \"EXTENSION - x\" app\n";
         assert!(required_extensions(toc).is_empty());
-        assert_eq!(without_extension_entries(toc), toc);
+        assert_eq!(main_entries(toc), toc);
+        assert!(!has_entries(&schema_entries(toc)));
     }
 }

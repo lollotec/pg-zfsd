@@ -12,13 +12,32 @@ use crate::state::{InstanceRecord, TemplateRecord};
 use crate::zfs::{props, Zfs};
 use crate::{Error, Result};
 
+/// Why [`Daemon::clone_and_start`] failed, and whether everything it created is gone again.
+#[derive(Debug)]
+pub(crate) struct StartFailure {
+    pub error: Error,
+    /// `Some` when undoing the clone failed too: a dataset (and maybe a server) is left behind,
+    /// so the instance row must stay for a later destroy to retry.
+    pub cleanup_error: Option<Error>,
+}
+
+impl From<Error> for StartFailure {
+    fn from(error: Error) -> Self {
+        Self { error, cleanup_error: None }
+    }
+}
+
 impl<Z: Zfs> Daemon<Z> {
     /// Clone `template` into `inst`'s dataset (which must not exist) and start it. On failure,
     /// undoes only what this call created: if the clone itself fails (for example because a
     /// dataset of that name already exists), nothing is destroyed.
-    pub(crate) async fn clone_and_start(&self, inst: &InstanceRecord, template: &TemplateRecord) -> Result<()> {
+    pub(crate) async fn clone_and_start(
+        &self,
+        inst: &InstanceRecord,
+        template: &TemplateRecord,
+    ) -> std::result::Result<(), StartFailure> {
         if template.pg_major != self.bins.major {
-            return Err(Error::PgMajorMismatch { template: template.pg_major, binaries: self.bins.major });
+            return Err(Error::PgMajorMismatch { template: template.pg_major, binaries: self.bins.major }.into());
         }
         let dataset = self.instance_dataset(&inst.name);
         let mut dataset_props = BTreeMap::from([
@@ -31,14 +50,15 @@ impl<Z: Zfs> Daemon<Z> {
         }
         self.zfs.clone_snapshot(&template.snapshot, &dataset, &dataset_props).await?;
 
-        let result = self.start_clone(inst, &dataset).await;
-        if let Err(e) = &result {
-            tracing::warn!(instance = %inst.name, error = %e, "start failed; destroying the new clone");
-            if let Err(e) = self.stop_and_destroy_dataset(&inst.name, StopMode::Immediate).await {
-                tracing::error!(instance = %inst.name, error = %e, "cleanup of failed clone failed");
-            }
+        let Err(error) = self.start_clone(inst, &dataset).await else {
+            return Ok(());
+        };
+        tracing::warn!(instance = %inst.name, %error, "start failed; destroying the new clone");
+        let cleanup_error = self.stop_and_destroy_dataset(&inst.name, StopMode::Immediate).await.err();
+        if let Some(ce) = &cleanup_error {
+            tracing::error!(instance = %inst.name, error = %ce, "cleanup of failed clone failed");
         }
-        result
+        Err(StartFailure { error, cleanup_error })
     }
 
     async fn start_clone(&self, inst: &InstanceRecord, dataset: &str) -> Result<()> {
