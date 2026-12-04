@@ -38,10 +38,15 @@
               ./Cargo.toml
               ./Cargo.lock
               ./crates
+              ./packaging
             ];
           };
 
           cargoLock.lockFile = ./Cargo.lock;
+
+          # nixpkgs' Rust build links rusqlite against the system SQLite instead of the bundled one.
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = [ pkgs.sqlite ];
 
           # Unit tests and the FakeZfs contract suite; the e2e feature needs root and PostgreSQL.
           doCheck = true;
