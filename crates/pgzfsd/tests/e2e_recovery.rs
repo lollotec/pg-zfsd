@@ -164,9 +164,21 @@ async fn reaper_and_extend() {
 
     // Extending an instance without a TTL gives it one.
     assert!(d.extend("c", 10).await.unwrap().expires_at.is_some());
-    let mut reaped = d.reap_expired_at(i64::MAX).await.unwrap();
-    reaped.sort();
-    assert_eq!(reaped, ["b", "c"]);
+
+    // An instance busy with another operation is skipped, not waited for.
+    Faults::set(&env.faults.pause_after_clone, true);
+    let task = tokio::spawn({
+        let d = Arc::clone(d);
+        async move { d.refresh("b", RefreshMode::Origin).await }
+    });
+    env.faults.clone_paused.notified().await;
+    assert_eq!(d.reap_expired_at(i64::MAX).await.unwrap(), ["c"]);
+    // That refresh dies midway; the reaper then destroys what it left.
+    task.abort();
+    let _ = task.await;
+    Faults::set(&env.faults.pause_after_clone, false);
+    assert_eq!(status(&env, "b"), InstanceStatus::Refreshing);
+    assert_eq!(d.reap_expired_at(i64::MAX).await.unwrap(), ["b"]);
     assert!(env.datasets("instances").await.is_empty());
     env.assert_no_servers();
 }
@@ -449,5 +461,52 @@ async fn background_loops_reap_and_restart() {
     assert_eq!(d.state.instance("kept").unwrap().unwrap().restart_attempts, 1);
     assert_eq!(count_items(&connect(&kept.database_url).await.unwrap()).await, 7);
     d.destroy("kept").await.unwrap();
+    env.assert_no_servers();
+}
+
+/// The safety property behind matching datasets by tag: a dataset with an instance's name but
+/// not its `pgzfsd:id` (untagged, or another id) is never started, stopped or destroyed on the
+/// row's behalf.
+#[tokio::test(flavor = "multi_thread")]
+async fn foreign_dataset_of_the_same_name_is_never_touched() {
+    let mut env = Env::new(17600, "", "").await;
+    env.make_dump("seven.dump", SHOP_V2).await;
+    env.import("app", "seven.dump").await.unwrap();
+    let d = Arc::clone(env.d());
+    let mut foreign = BTreeMap::new();
+    for (name, props) in [("a", BTreeMap::new()), ("b", tags("instance", &Uuid::new_v4().to_string()))] {
+        d.provision(&req(Some(name))).await.unwrap();
+        stop(&env.cluster_of(name).await).await;
+        let ds = d.instance_dataset(name);
+        d.zfs.destroy_recursive(&ds).await.unwrap();
+        d.zfs.create(&ds, &props).await.unwrap();
+        let marker = d.zfs.mountpoint(&ds).await.unwrap().join("precious");
+        std::fs::write(&marker, "keep").unwrap();
+        foreign.insert(name, (ds, marker));
+    }
+
+    // The supervisor reports both lost and starts nothing in them.
+    let mut lost = d.check_health().await.unwrap().lost;
+    lost.sort();
+    assert_eq!(lost, ["a", "b"]);
+    assert!(!foreign["a"].1.with_file_name("pgdata").exists() && !foreign["b"].1.with_file_name("pgdata").exists());
+
+    // Destroying a ready row removes the row only.
+    d.state.set_instance_status("a", InstanceStatus::Ready, None).unwrap();
+    d.destroy("a").await.unwrap();
+    assert!(d.state.instance("a").unwrap().is_none());
+    assert!(foreign["a"].1.exists());
+
+    // Reconciliation undoing a `provisioning` row removes the row only, and reports the
+    // datasets: the untagged one as unmanaged, the one tagged with another id as an orphan.
+    d.state.set_instance_status("b", InstanceStatus::Provisioning, None).unwrap();
+    drop(d);
+    env.restart().await;
+    let report = env.d().recover().await.unwrap();
+    assert_eq!(report.provisions_undone, ["b"]);
+    assert!(env.d().state.instance("b").unwrap().is_none());
+    assert!(foreign["a"].1.exists() && foreign["b"].1.exists());
+    assert_eq!(report.unmanaged, std::slice::from_ref(&foreign["a"].0));
+    assert_eq!(report.orphans, std::slice::from_ref(&foreign["b"].0));
     env.assert_no_servers();
 }
