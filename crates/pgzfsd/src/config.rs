@@ -181,6 +181,15 @@ impl Config {
         if let Some(t) = &self.default_template {
             crate::names::validate_name(t)?;
         }
+        // state_dir is made root-only (0700); pg_restore, running as os_user, could not read dumps.
+        if self.import_dir.starts_with(&self.state_dir) {
+            return Err(Error::Config(format!(
+                "import_dir {} must not be inside state_dir {}: state_dir is root-only, and dumps are read as {}",
+                self.import_dir.display(),
+                self.state_dir.display(),
+                self.os_user
+            )));
+        }
         // Rendered raw into pg_hba.conf and DATABASE_URL: keep them plain identifiers.
         for (key, value) in [("app_role", &self.app_role), ("app_database", &self.app_database)] {
             if !is_plain_identifier(value) || value == "postgres" {
@@ -358,6 +367,8 @@ mod tests {
             "hba_allowed_cidrs = [\"all\"]",
             "template_extensions = [\"x; drop\"]",
             "max_concurrent_provisions = 0",
+            // import_dir (/srv/pgzfsd/imports in the example) inside the root-only state_dir.
+            "state_dir = \"/srv/pgzfsd\"",
         ] {
             // Top-level keys must precede the first table.
             let text = format!("{bad}\n{base}");

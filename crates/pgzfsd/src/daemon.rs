@@ -69,6 +69,33 @@ impl StateDirLock {
     }
 }
 
+/// `pg_restore` reads dumps by path as the OS user, so it must be able to enter and list
+/// `import_dir`. Checked at startup, not at the first failed import.
+async fn check_import_dir(dir: &Path, user: &OsUser) -> Result<()> {
+    let ok = user
+        .command("test", Path::new("/"))
+        .arg("-d")
+        .arg(dir)
+        .arg("-a")
+        .arg("-r")
+        .arg(dir)
+        .arg("-a")
+        .arg("-x")
+        .arg(dir)
+        .status()
+        .await?
+        .success();
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Config(format!(
+            "import_dir {} must be a directory the {} user can read and enter (pg_restore reads dumps as that user)",
+            dir.display(),
+            user.name
+        )))
+    }
+}
+
 fn system_clock() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -94,6 +121,7 @@ impl<Z: Zfs> Daemon<Z> {
         let user = OsUser::lookup(&cfg.os_user)?;
         let bins = PgBinaries::new(&cfg.pg_bin_dir, cfg.pg_major);
         bins.verify(&user).await?;
+        check_import_dir(&cfg.import_dir, &user).await?;
         let daemon = Self {
             instance_locks: KeyedLocks::default(),
             import_locks: KeyedLocks::default(),

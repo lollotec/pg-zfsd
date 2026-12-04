@@ -3,10 +3,12 @@
 # throwaway file-backed pool. Needs root, OpenZFS (the kernel module plus zfs and zpool), an OS
 # user named postgres, and PostgreSQL 16 binaries (override with PGZFSD_TEST_PG_BIN).
 #
-#   sudo env "PATH=$PATH" scripts/zfs-integration.sh [extra cargo test arguments]
+#   sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" scripts/zfs-integration.sh [cargo test args]
 #
-# It creates a pool named pgzt-<random> on a sparse 2 GiB file under /var/tmp, and on exit
-# destroys that pool (only that one: never one it did not create) and removes the file.
+# (RUSTUP_HOME lets root use a rustup toolchain installed for your user.) It builds into
+# $CARGO_TARGET_DIR (default /var/tmp/pgzfsd-zfs-target), so no root-owned files end up in the
+# checkout. It creates a pool named pgzt-<random> on a sparse 8 GiB file under /var/tmp, and on
+# exit destroys that pool (only that one: never one it did not create) and removes the file.
 set -euo pipefail
 
 if [ "$(id -u)" != 0 ]; then
@@ -37,13 +39,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-truncate -s 2G "$img"
-zpool create -m "/$pool" "$pool" "$img"
+truncate -s 8G "$img"
+zpool create -m "/$pool" -O compression=lz4 -O atime=off "$pool" "$img"
 created=1
 chmod 755 "/$pool"
 zfs create "$pool/e2e"
 echo "test pool: $pool (on $img)"
 
 cd "$(dirname "$0")/.."
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/var/tmp/pgzfsd-zfs-target}"
 PGZFSD_TEST_ZFS_PARENT="$pool/e2e" cargo test -p pgzfsd --features e2e \
     --test zfs_contract --test e2e_ops --test e2e_recovery --test e2e_api "$@"

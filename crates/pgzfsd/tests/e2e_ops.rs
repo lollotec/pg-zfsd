@@ -1,5 +1,5 @@
-//! End-to-end tests of import, provision and destroy (DESIGN.md §4) with FakeZfs and real
-//! PostgreSQL. Run as root: `cargo test -p pgzfsd --features e2e`.
+//! End-to-end tests of import, provision and destroy (DESIGN.md §4) with real
+//! PostgreSQL, on FakeZfs or (with PGZFSD_TEST_ZFS_PARENT) real ZFS. Run as root: `cargo test -p pgzfsd --features e2e`.
 #![cfg(feature = "e2e")]
 
 mod common;

@@ -41,10 +41,12 @@ sudo install -m 0644 packaging/pgzfsd.service /etc/systemd/system/
 
 Edit `/etc/pgzfsd/config.toml`: at least `pool_root` (a dataset name on an existing pool; it is
 created, with `compression=lz4` and `atime=off`, if missing), `pg_bin_dir`/`pg_major`,
-`import_dir` and `advertise_host`. Check it, start the daemon, and add users who may use the API
-to the `pgzfsd` group:
+`import_dir` and `advertise_host`. Create the import directory: members of `pgzfsd` put dumps
+there, and the `postgres` user must be able to read them. Then check the config, start the
+daemon, and add users who may use the API to the `pgzfsd` group:
 
 ```bash
+sudo install -d -m 2775 -g pgzfsd /srv/pgzfsd/imports
 sudo pgzfsd --check-config
 sudo systemctl daemon-reload
 sudo systemctl enable --now pgzfsd
@@ -88,5 +90,5 @@ The ZFS backend contract suite (`tests/zfs_contract.rs`) runs against the fake i
 on a file-backed pool it creates and destroys (DESIGN.md §10):
 
 ```bash
-sudo env "PATH=$PATH" scripts/zfs-integration.sh
+sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" scripts/zfs-integration.sh
 ```

@@ -7,7 +7,9 @@ pool_root = "tank/pgzfsd"
 pg_bin_dir = "/usr/lib/postgresql/16/bin"
 pg_major = 16
 advertise_host = "localhost"
-import_dir = "/var/lib/pgzfsd/imports"
+# Dumps to import; readable by the postgres user (pg_restore reads them as it), and not inside
+# state_dir (default /var/lib/pgzfsd, root-only).
+import_dir = "/srv/pgzfsd/imports"
 default_template = "myapp"
 default_ttl_secs = 86400            # 24h; 0 = no expiry
 instance_refquota = "20G"

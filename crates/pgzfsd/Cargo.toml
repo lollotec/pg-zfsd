@@ -5,7 +5,8 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-# End-to-end tests that need root and real PostgreSQL binaries (FakeZfs backend).
+# End-to-end tests that need root and real PostgreSQL binaries (FakeZfs, or real ZFS with
+# PGZFSD_TEST_ZFS_PARENT: see scripts/zfs-integration.sh).
 e2e = []
 
 [dependencies]

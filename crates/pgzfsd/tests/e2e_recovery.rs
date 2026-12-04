@@ -1,5 +1,5 @@
 //! End-to-end tests of refresh, template GC, the TTL reaper, startup reconciliation and the
-//! supervisor (DESIGN.md §4, §5) with FakeZfs and real PostgreSQL. Crashes are simulated by
+//! supervisor (DESIGN.md §4, §5) with real PostgreSQL, on FakeZfs or (with PGZFSD_TEST_ZFS_PARENT) real ZFS. Crashes are simulated by
 //! aborting operations at an injected pause and reopening the daemon, with servers left running
 //! as `KillMode=process` leaves them. Run as root: `cargo test -p pgzfsd --features e2e`.
 #![cfg(feature = "e2e")]

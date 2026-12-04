@@ -234,7 +234,7 @@ Unknown keys are errors in every table except `[instance_profile]`, which is a f
 | `default_ttl_secs` | TTL applied when none is given |
 | `max_instances`, `instance_refquota` | Capacity limits |
 | `instance_profile` | Map of `-c` settings. Defaults to an ephemeral profile: `shared_buffers=128MB`, `max_connections=50`, `fsync=off`, `synchronous_commit=off`, `full_page_writes=off`. Documented as unsafe for durable data. |
-| `import_dir`, `import_jobs`, `import_timeout_secs` | Allowed import source directory (dumps must be readable by `os_user`); `pg_restore -j`; restore timeout |
+| `import_dir`, `import_jobs`, `import_timeout_secs` | Allowed import source directory (dumps must be readable by `os_user`; checked at startup, and it may not be inside the root-only `state_dir`); `pg_restore -j`; restore timeout |
 | `template_extensions`, `allow_restore_errors` | Extensions a dump may use (created as superuser); whether restore errors are tolerated |
 | `post_restore_sql` | SQL files run as superuser in the app database after the restore |
 | `pool_root_props` | Properties set on `pool_root` when the daemon creates it (default `compression=lz4`, `atime=off`) |
@@ -328,10 +328,10 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
   9. The API through the real CLI code: the whole lifecycle, every error code path, TCP token checks, socket permissions, and a client that disconnects mid-provision (the provision still completes; with operations run inline the test fails).
   10. New datasets that come up unmounted get one `zfs mount` before anything is written into them, or the import or provision fails and the dataset is destroyed. A supervisor pass lists datasets once.
   11. The `pgzfsd` binary with the fake backend: `READY=1` once serving, a second daemon on the same `state_dir` refused, SIGTERM exits cleanly and leaves databases running, and a restart adopts them.
-- **Real-ZFS integration** (on a Linux host or VM with OpenZFS, as root, with PG16 and a `postgres` user). `scripts/zfs-integration.sh` creates a pool named `pgzt-<random>` on a sparse 2 GiB file. It runs the contract suite and the `e2e_ops`, `e2e_recovery` and `e2e_api` tests against it with CliZfs, then destroys that pool, and never one it did not create:
+- **Real-ZFS integration** (on a Linux host or VM with OpenZFS, as root, with PG16 and a `postgres` user). `scripts/zfs-integration.sh` creates a pool named `pgzt-<random>` on a sparse 8 GiB file, with `compression=lz4`. It runs the contract suite and the `e2e_ops`, `e2e_recovery` and `e2e_api` tests against it with CliZfs, then destroys that pool, and never one it did not create:
 
   ```bash
-  sudo env "PATH=$PATH" scripts/zfs-integration.sh
+  sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" scripts/zfs-integration.sh
   ```
 
   The tests select real ZFS through `PGZFSD_TEST_ZFS_PARENT=<pool>/<dataset>`, an existing dataset. Each test creates its own uniquely named dataset below it, refuses one that already exists, and destroys only that one. If the variable is set but the dataset is unusable, the tests fail rather than fall back to the fake. Fault injection (failed clones, destroys and mounts; pauses that simulate crashes) wraps either backend, so the same tests run on both. Afterwards, check by hand that clones are near-instant and nearly zero-size (`zfs list -o used,refer`).
