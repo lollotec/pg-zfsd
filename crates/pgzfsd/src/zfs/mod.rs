@@ -58,3 +58,50 @@ pub trait Zfs: Send + Sync {
 
     fn mountpoint(&self, dataset: &str) -> impl Future<Output = Result<PathBuf>> + Send;
 }
+
+/// Runtime-selected backend. `Zfs` is not dyn-compatible (`impl Future` methods), so the daemon
+/// dispatches through this enum instead of `Box<dyn Zfs>`.
+#[derive(Debug, Clone)]
+pub enum AnyZfs {
+    Cli(cli::CliZfs),
+    Fake(fake::FakeZfs),
+}
+
+macro_rules! delegate {
+    ($self:ident, $z:ident => $call:expr) => {
+        match $self {
+            AnyZfs::Cli($z) => $call.await,
+            AnyZfs::Fake($z) => $call.await,
+        }
+    };
+}
+
+impl Zfs for AnyZfs {
+    async fn create(&self, dataset: &str, props: &BTreeMap<String, String>) -> Result<()> {
+        delegate!(self, z => z.create(dataset, props))
+    }
+    async fn snapshot(&self, snapshot: &str) -> Result<()> {
+        delegate!(self, z => z.snapshot(snapshot))
+    }
+    async fn clone_snapshot(&self, snapshot: &str, target: &str, props: &BTreeMap<String, String>) -> Result<()> {
+        delegate!(self, z => z.clone_snapshot(snapshot, target, props))
+    }
+    async fn destroy_recursive(&self, dataset: &str) -> Result<()> {
+        delegate!(self, z => z.destroy_recursive(dataset))
+    }
+    async fn set(&self, dataset: &str, prop: &str, value: &str) -> Result<()> {
+        delegate!(self, z => z.set(dataset, prop, value))
+    }
+    async fn mount(&self, dataset: &str) -> Result<()> {
+        delegate!(self, z => z.mount(dataset))
+    }
+    async fn list(&self, root: &str) -> Result<Vec<DatasetInfo>> {
+        delegate!(self, z => z.list(root))
+    }
+    async fn clones_of(&self, snapshot: &str) -> Result<Vec<String>> {
+        delegate!(self, z => z.clones_of(snapshot))
+    }
+    async fn mountpoint(&self, dataset: &str) -> Result<PathBuf> {
+        delegate!(self, z => z.mountpoint(dataset))
+    }
+}

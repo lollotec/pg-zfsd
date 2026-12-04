@@ -1,6 +1,6 @@
 [Unit]
 Description=pg-zfsd: PostgreSQL instances from ZFS clones
-Documentation=https://github.com/lollotec/pg-zfsd/blob/main/docs/DESIGN.md
+Documentation=https://github.com/lollotec/pg-zfsd
 # Datasets must be mounted before reconciliation, or the daemon would see bare mountpoints.
 Requires=zfs-mount.service
 After=zfs-mount.service zfs.target network-online.target
