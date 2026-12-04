@@ -38,8 +38,6 @@ pub enum Error {
     AlreadyRunning(PathBuf),
     #[error("state database: {0}")]
     State(String),
-    #[error("not implemented yet: {0} (see docs/DESIGN.md §9)")]
-    Unimplemented(&'static str),
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]

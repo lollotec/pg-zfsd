@@ -25,7 +25,7 @@ use crate::pg::settings::{self, IMPORT_PORT};
 use crate::pg::sql::quote_ident;
 use crate::pg::{runas, toc};
 use crate::state::NewTemplate;
-use crate::zfs::{props, Zfs};
+use crate::zfs::{props, DatasetInfo, Zfs};
 use crate::{names, Error, Result};
 
 /// An accepted import, running in the background.
@@ -150,7 +150,8 @@ impl<Z: Zfs + 'static> Daemon<Z> {
         ]);
         self.zfs.create(&job.dataset, &dataset_props).await?;
         *dataset_created = true;
-        let cluster = self.cluster_at(&self.zfs.mountpoint(&job.dataset).await?);
+        // `zfs create` may succeed without mounting the new dataset.
+        let cluster = self.cluster_at(&self.mounted_mountpoint(&job.dataset).await?);
         cluster.prepare(&self.hba(), &self.ident())?;
 
         log.line("reading the dump's table of contents");
@@ -284,7 +285,10 @@ impl<Z: Zfs + 'static> Daemon<Z> {
     }
 
     async fn cleanup_failed_import(&self, job: &Job) {
-        if let Ok(mountpoint) = self.zfs.mountpoint(&job.dataset).await {
+        // Only a mounted dataset can hold a server or logs; never look into a bare directory.
+        if let Ok(Some(DatasetInfo { mountpoint: Some(mountpoint), mounted: true, .. })) =
+            self.dataset_info(&job.dataset).await
+        {
             let cluster = self.cluster_at(&mountpoint);
             if let Err(e) = cluster.stop(StopMode::Immediate, self.stop_timeout()).await {
                 job.log.line(&format!("stopping the import server failed: {e}"));

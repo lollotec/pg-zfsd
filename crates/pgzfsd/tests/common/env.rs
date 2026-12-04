@@ -6,8 +6,9 @@ use std::sync::Arc;
 use pgzfs_types::CreateInstanceRequest;
 use pgzfsd::config::Config;
 use pgzfsd::daemon::Daemon;
-use pgzfsd::zfs::fake::FakeZfs;
 use pgzfsd::zfs::Zfs;
+
+use super::pool::TestPool;
 
 use super::*;
 
@@ -16,6 +17,8 @@ pub type D = Daemon<FlakyZfs>;
 /// The daemon listens on 127.0.0.1 with ports `port_start..port_start+9`. `extra` holds extra
 /// top-level config keys; `tables` replaces the default `[instance_profile]`.
 pub struct Env {
+    /// Declared first so it is dropped first: on real ZFS its dataset goes before the temp dir.
+    pub pool: TestPool,
     pub root: tempfile::TempDir,
     daemon: Option<Arc<D>>,
     pub port_start: u16,
@@ -26,6 +29,7 @@ pub struct Env {
 impl Drop for Env {
     fn drop(&mut self) {
         stop_all_under(self.root.path());
+        stop_all_under(&self.pool.data_root);
     }
 }
 
@@ -33,12 +37,13 @@ impl Env {
     pub async fn new(port_start: u16, extra: &str, tables: &str) -> Env {
         require_root();
         let root = temp_root();
+        let pool = TestPool::new(&root.path().join("z"), "tank/p").await;
         let imports = root.path().join("imports");
         std::fs::create_dir(&imports).unwrap();
         pg_user().chown(&imports).unwrap();
         let text = format!(
             r#"{extra}
-pool_root = "tank/p"
+pool_root = "{pool_root}"
 state_dir = "{state}"
 pg_bin_dir = "{bin}"
 pg_major = {PG_MAJOR}
@@ -52,6 +57,7 @@ max_instances = 5
 start = {port_start}
 end = {port_end}
 "#,
+            pool_root = pool.pool_root,
             state = root.path().join("state").display(),
             bin = pg_bin_dir().display(),
             imports = imports.display(),
@@ -62,14 +68,14 @@ end = {port_end}
         } else {
             tables
         };
-        let mut env = Env { root, daemon: None, port_start, config: text + tables, faults: Default::default() };
+        let mut env = Env { pool, root, daemon: None, port_start, config: text + tables, faults: Default::default() };
         env.daemon = Some(Arc::new(env.open().await));
         env
     }
 
     async fn open(&self) -> D {
         let cfg = Config::parse(&self.config).unwrap();
-        let zfs = FlakyZfs::with_faults(FakeZfs::open(self.root.path().join("z")).unwrap(), Arc::clone(&self.faults));
+        let zfs = FlakyZfs::with_faults(self.pool.zfs(), Arc::clone(&self.faults));
         Daemon::open(cfg, zfs).await.unwrap()
     }
 
@@ -78,7 +84,7 @@ end = {port_end}
     }
 
     /// Simulate a daemon restart: drop the daemon (it must not be shared any more: an aborted
-    /// task's clone, say, must be gone) and its FakeZfs, then open both again from disk. Servers
+    /// task's clone, say, must be gone) and its backend, then open both again from disk. Servers
     /// keep running, as with `KillMode=process`. Faults carry over.
     pub async fn restart(&mut self) {
         let d = self.daemon.take().expect("daemon is open");
@@ -125,9 +131,13 @@ end = {port_end}
         Ok(started.template_id)
     }
 
-    /// Datasets below `tank/p/<parent>`.
+    pub fn pool_root(&self) -> &str {
+        &self.pool.pool_root
+    }
+
+    /// Datasets below `<pool_root>/<parent>`.
     pub async fn datasets(&self, parent: &str) -> Vec<String> {
-        let parent = format!("tank/p/{parent}");
+        let parent = format!("{}/{parent}", self.pool_root());
         self.d().zfs.list(&parent).await.unwrap().into_iter().map(|d| d.name).filter(|n| *n != parent).collect()
     }
 
@@ -137,9 +147,13 @@ end = {port_end}
         d.cluster_at(&d.zfs.mountpoint(&d.instance_dataset(name)).await.unwrap())
     }
 
-    /// No server process runs anywhere under the root.
+    /// No server process runs anywhere under the root or the datasets' mountpoints.
     pub fn assert_no_servers(&self) {
-        let procs: Vec<_> = pgzfsd::procfs::processes_with_cwd_in(self.root.path())
+        let mut procs = pgzfsd::procfs::processes_with_cwd_in(self.root.path());
+        if self.pool.is_real() {
+            procs.extend(pgzfsd::procfs::processes_with_cwd_in(&self.pool.data_root));
+        }
+        let procs: Vec<_> = procs
             .into_iter()
             .filter(|p| p.exe.as_ref().is_some_and(|e| e.ends_with("postgres")))
             .collect();

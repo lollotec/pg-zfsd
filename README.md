@@ -7,11 +7,13 @@ from ZFS copy-on-write clones of the latest imported template database.
 pg_dump file ──import──▶ templates/<id>@ready ──zfs clone──▶ instances/<name> ──▶ DATABASE_URL
 ```
 
-**Status:** M1–M4 of five milestones are done: import, provision, refresh (`latest` and
-`origin`), destroy, template GC, TTL expiry, crash recovery and postmaster supervision, served
-over an HTTP API (Unix socket, optional TCP with bearer tokens) with the `pgzfs` CLI. Everything
-is tested end to end against real PostgreSQL with a directory-backed ZFS stand-in. The real `zfs`
-backend is M5, so nothing has run on real ZFS yet.
+**Status:** all five milestones are implemented, but none of it has run on real ZFS yet. The
+daemon covers import, provision, refresh (`latest` and `origin`), destroy, template GC, TTL
+expiry, crash recovery and postmaster supervision, served over an HTTP API (Unix socket, optional
+TCP with bearer tokens) with the `pgzfs` CLI. Everything is tested end to end against real
+PostgreSQL with a directory-backed ZFS stand-in. The real `zfs` backend is written and passes
+its unit tests. The same suites against a real pool (`scripts/zfs-integration.sh`) have not been
+run yet: do that on your ZFS host before relying on it.
 The architecture is described in [docs/DESIGN.md](docs/DESIGN.md); milestones are in §9.
 
 ## Layout
@@ -22,6 +24,36 @@ The architecture is described in [docs/DESIGN.md](docs/DESIGN.md); milestones ar
 | `crates/pgzfs` | CLI client |
 | `crates/pgzfs-types` | API request/response types shared by both |
 | `packaging/` | systemd unit, example config |
+| `scripts/zfs-integration.sh` | runs the tests against real ZFS on a throwaway pool |
+
+## Installing
+
+On a Linux host with OpenZFS, PostgreSQL (one major version, e.g. 16) and a `postgres` OS user:
+
+```bash
+cargo build --release
+sudo install -m 0755 target/release/pgzfsd target/release/pgzfs /usr/local/bin/
+sudo install -D -m 0644 packaging/pgzfsd.sysusers /usr/lib/sysusers.d/pgzfsd.conf
+sudo systemd-sysusers
+sudo install -D -m 0640 packaging/config.example.toml /etc/pgzfsd/config.toml
+sudo install -m 0644 packaging/pgzfsd.service /etc/systemd/system/
+```
+
+Edit `/etc/pgzfsd/config.toml`: at least `pool_root` (a dataset name on an existing pool; it is
+created, with `compression=lz4` and `atime=off`, if missing), `pg_bin_dir`/`pg_major`,
+`import_dir` and `advertise_host`. Check it, start the daemon, and add users who may use the API
+to the `pgzfsd` group:
+
+```bash
+sudo pgzfsd --check-config
+sudo systemctl daemon-reload
+sudo systemctl enable --now pgzfsd
+sudo usermod -aG pgzfsd "$USER"
+```
+
+The daemon runs as root (ZFS needs it) and runs PostgreSQL as `postgres`. Instance servers keep
+running across daemon restarts and upgrades (the unit uses `KillMode=process`), and the daemon
+adopts them when it starts again. `pgzfs rm` stops and destroys an instance.
 
 ## Usage
 
@@ -51,4 +83,10 @@ the OS must have a `postgres` user:
 cargo test -p pgzfsd --features e2e
 ```
 
-Real-ZFS integration tests need a host with OpenZFS (DESIGN.md §10).
+The ZFS backend contract suite (`tests/zfs_contract.rs`) runs against the fake in every
+`cargo test`. On a host with OpenZFS, this runs it and the end-to-end tests against real ZFS,
+on a file-backed pool it creates and destroys (DESIGN.md §10):
+
+```bash
+sudo env "PATH=$PATH" scripts/zfs-integration.sh
+```

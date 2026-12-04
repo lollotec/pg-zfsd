@@ -80,11 +80,12 @@ async fn refresh_in_both_modes_and_template_gc() {
     // GC cross-checks ZFS: a clone state knows nothing of keeps a template.
     let v3 = env.import("app", "seven.dump").await.unwrap();
     let t2 = d.state.template(v2).unwrap().unwrap();
-    d.zfs.clone_snapshot(&t2.snapshot, "tank/p/stray", &BTreeMap::new()).await.unwrap();
+    let stray = format!("{}/stray", env.pool_root());
+    d.zfs.clone_snapshot(&t2.snapshot, &stray, &BTreeMap::new()).await.unwrap();
     d.destroy("a").await.unwrap();
     assert_eq!(d.state.template(v2).unwrap().unwrap().status, TemplateStatus::Ready);
     assert!(d.gc().await.unwrap().is_empty());
-    d.zfs.destroy_recursive("tank/p/stray").await.unwrap();
+    d.zfs.destroy_recursive(&stray).await.unwrap();
     assert_eq!(d.gc().await.unwrap(), [v2]);
     assert_eq!(env.datasets("templates").await, [d.template_dataset(v3)]);
     env.assert_no_servers();
@@ -517,5 +518,45 @@ async fn foreign_dataset_of_the_same_name_is_never_touched() {
     assert!(foreign["a"].1.exists() && foreign["b"].1.exists());
     assert_eq!(report.unmanaged, std::slice::from_ref(&foreign["a"].0));
     assert_eq!(report.orphans, std::slice::from_ref(&foreign["b"].0));
+    env.assert_no_servers();
+}
+
+/// `zfs create` and `zfs clone` can succeed without mounting the new dataset (and exit 0).
+/// Nothing is written into it unmounted: it gets one `zfs mount`, or the import or provision
+/// fails and the dataset is destroyed.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_datasets_are_mounted_before_use() {
+    let env = Env::new(17400, "", "").await;
+    let d = env.d();
+    env.make_dump("seven.dump", SHOP_V2).await;
+    Faults::set(&env.faults.unmount_new, true);
+
+    Faults::set(&env.faults.fail_mount, true);
+    let err = env.import("app", "seven.dump").await.unwrap_err().to_string();
+    assert!(err.contains("not mounted"), "{err}");
+    assert!(env.datasets("templates").await.is_empty());
+    Faults::set(&env.faults.fail_mount, false);
+    env.import("app", "seven.dump").await.unwrap();
+
+    Faults::set(&env.faults.fail_mount, true);
+    let err = d.provision(&req(Some("a"))).await.unwrap_err().to_string();
+    assert!(err.contains("not mounted"), "{err}");
+    assert!(env.datasets("instances").await.is_empty());
+    assert!(d.state.instance("a").unwrap().is_none());
+    Faults::set(&env.faults.fail_mount, false);
+    let a = d.provision(&req(Some("a"))).await.unwrap();
+    assert_eq!(count_items(&connect(&a.database_url).await.unwrap()).await, 7);
+
+    // A health pass lists the datasets once, not once per instance.
+    Faults::set(&env.faults.unmount_new, false);
+    d.provision(&req(Some("b"))).await.unwrap();
+    d.provision(&req(Some("c"))).await.unwrap();
+    let before = env.faults.list_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let health = d.check_health().await.unwrap();
+    assert!(health.restarted.is_empty() && health.lost.is_empty(), "{health:?}");
+    assert_eq!(env.faults.list_calls.load(std::sync::atomic::Ordering::SeqCst) - before, 1);
+    for name in ["a", "b", "c"] {
+        d.destroy(name).await.unwrap();
+    }
     env.assert_no_servers();
 }

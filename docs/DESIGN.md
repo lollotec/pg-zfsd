@@ -61,6 +61,15 @@ Everything an instance owns lives in its dataset, so `zfs destroy -r` removes al
 
 ZFS user properties tag every managed dataset: `pgzfsd:kind=template|instance`, `pgzfsd:id=<uuid>`, `pgzfsd:template=<name>`. Startup reconciliation uses these tags to find orphans.
 
+**Talking to ZFS** (`CliZfs`). The daemon runs the `zfs` command line (from `PATH`), never libzfs. The points it relies on were checked against the OpenZFS sources (`cmd/zfs/zfs_main.c`, `lib/libzfs/libzfs_util.c`):
+- Every command runs with `LC_ALL=C`, no stdin, and a 10-minute timeout, and is killed if its caller gives up. Failures are classified from the C-locale message: "dataset does not exist" becomes the typed `DatasetNotFound` (a no-op for destroy), "filesystem already mounted" is success for `mount`, and "busy" (a process still releasing the mount) makes `destroy` retry five times with a growing delay before failing.
+- Datasets are listed with one `zfs get -H -p -r -t filesystem -o name,property,value,source mounted,mountpoint,pgzfsd:kind,pgzfsd:id,pgzfsd:template`. A tag counts only if its source is `local`: user properties are inherited, so a dataset someone creates below one of ours would otherwise carry our `pgzfsd:id` and be mistaken for it.
+- `zfs create` and `zfs clone` do not reliably report a failed mount: current OpenZFS exits 0, and older versions exit 1 with "filesystem successfully created, but not mounted". Both count as created, and every user of a new dataset checks `mounted` first, with one `zfs mount` attempt, before writing anything into it. Writing into a bare mountpoint directory would hide the files under the real mount, or make it fail later.
+- Destroys are always `destroy -r`, never `-R`: a template with clones must fail to destroy, never take the clones with it.
+- The supervisor lists `instances/` once per pass rather than once per instance. It acts on that possibly stale listing only when the instance looks healthy, and looks again before treating one as lost or unmounted.
+
+A contract test suite (`tests/zfs_contract.rs`) asserts these semantics for any backend. It runs against FakeZfs in every `cargo test`, and against CliZfs on a real pool (§10). That shared suite is what makes the fake-backed end-to-end tests evidence about real ZFS.
+
 ## 3. State and source of truth
 
 - **SQLite** (`/var/lib/pgzfsd/state.db`, mode 0600, WAL mode) is the authoritative store for metadata and secrets. Instance passwords are kept there, never in ZFS properties, because `zfs get` is world-readable.
@@ -250,7 +259,7 @@ crates/pgzfsd/             daemon (lib + bin)
   src/daemon.rs            Daemon context: config, backends, state, locks; operations are its methods
   src/zfs/{mod.rs,cli.rs,fake.rs}
                            trait Zfs { create, clone, snapshot, destroy, list, get/set props, mountpoint }
-                           CliZfs runs `zfs -H -p`. FakeZfs copies directories under a temp root,
+                           CliZfs runs `zfs -H -p` (§2, "Talking to ZFS"). FakeZfs copies directories under a temp root,
                            which enables end-to-end tests without ZFS. It keeps one flat directory
                            per dataset plus a JSON metadata file, stages copies and renames them
                            into place, and on open discards anything the metadata doesn't know,
@@ -274,6 +283,7 @@ crates/pgzfs/              client library (hyper HTTP/1 over the Unix socket or 
                            (`cli::run`, a library function so tests drive the real commands)
 packaging/pgzfsd.service   systemd unit (Type=notify, KillMode=process)
 packaging/pgzfsd.sysusers  the socket group
+scripts/zfs-integration.sh real-ZFS test run on a throwaway file-backed pool
 docs/DESIGN.md
 ```
 
@@ -300,11 +310,12 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
 - **M2 (done).** Import, provision and destroy with `FakeZfs` and real PG16, plus the shared `clone_and_start` routine. The `Daemon` context (`src/daemon.rs`) holds config, backends, state and locks; operations are methods on it.
 - **M3 (done).** Refresh in both modes (validated before anything is destroyed), template GC with the clones cross-check, the TTL reaper and `extend`, startup reconciliation (including orphans, leftover import tools and unmounted datasets), and the supervisor with backoff, cap and stability reset; `Daemon::recover` and `Daemon::spawn_background` for the binary to call (M4).
 - **M4 (done).** HTTP API (operations in tracked tasks, stable error codes, body limit), bearer-token auth on TCP, the socket's group and mode, the `pgzfs` client library and CLI, the daemon binary (state-dir lock, recover, readiness notification, graceful shutdown), the `fake` ZFS backend for running the binaries without ZFS, and the systemd unit (`Type=notify`, stop timeout) with a sysusers snippet.
-- **M5.** `CliZfs`, a real-ZFS integration suite, and documentation.
+- **M5 (implemented; not yet run on real ZFS).** `CliZfs` (§2) and the mount checks it calls for. The backend contract suite, which passes against FakeZfs. A real-ZFS mode for the end-to-end tests and a script that runs it on a throwaway pool (§10). Installation documentation in the README. The real-ZFS run needs a host with OpenZFS; the development container has none, so CliZfs has so far been tested only against a stub `zfs` and through its pure parsing and classification functions.
 
 ## 10. Verification
 
-- **Unit tests** (`cargo test`): port allocation; state transitions; GC eligibility rules; settings rendering; `CliZfs` command construction and output parsing (using recorded `zfs -H -p` output).
+- **Unit tests** (`cargo test`): port allocation; state transitions; GC eligibility rules; settings rendering; `CliZfs` argument construction, output parsing and error classification (with output and messages as OpenZFS prints them), and its process handling against a stub `zfs` (locale, timeout, busy retries, missing binary).
+- **Backend contract** (`tests/zfs_contract.rs`, in every `cargo test`): what the daemon relies on from any `Zfs` backend (§2), run against FakeZfs, and against CliZfs in the real-ZFS run.
 - **End-to-end tests without ZFS** (`cargo test -p pgzfsd --features e2e`, as root). They fail rather than skip without root or the binaries; `PGZFSD_TEST_PG_BIN` overrides the binary directory. Clusters run socket-only so tests never contend for TCP ports, and a drop guard stops them if an assertion fails. These use `FakeZfs` with the real PG16 binaries in `/usr/lib/postgresql/16/bin`. Each test is a short sequence:
   1. Make a small `pg_dump -Fc` fixture.
   2. Import it, provision two instances, and connect with the returned URLs.
@@ -315,14 +326,15 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
   7. After a restart: running servers are adopted (same postmaster, same client connection), stopped ones handed to the supervisor (started on its first pass; unmountable ones end `failed`), missing datasets reported `lost`; orphans reported, and destroyed only under `orphan_policy = destroy` with a non-empty state.
   8. Kill a postmaster: the supervisor waits out the backoff, restarts it, resets the count once stable, and after `max_restart_attempts` failed starts marks it `failed` with the reason.
   9. The API through the real CLI code: the whole lifecycle, every error code path, TCP token checks, socket permissions, and a client that disconnects mid-provision (the provision still completes; with operations run inline the test fails).
-  10. The `pgzfsd` binary with the fake backend: `READY=1` once serving, a second daemon on the same `state_dir` refused, SIGTERM exits cleanly and leaves databases running, and a restart adopts them.
-- **Real-ZFS integration** (on a Linux host or VM with OpenZFS, as root). Create a file-backed pool:
+  10. New datasets that come up unmounted get one `zfs mount` before anything is written into them, or the import or provision fails and the dataset is destroyed. A supervisor pass lists datasets once.
+  11. The `pgzfsd` binary with the fake backend: `READY=1` once serving, a second daemon on the same `state_dir` refused, SIGTERM exits cleanly and leaves databases running, and a restart adopts them.
+- **Real-ZFS integration** (on a Linux host or VM with OpenZFS, as root, with PG16 and a `postgres` user). `scripts/zfs-integration.sh` creates a pool named `pgzt-<random>` on a sparse 2 GiB file. It runs the contract suite and the `e2e_ops`, `e2e_recovery` and `e2e_api` tests against it with CliZfs, then destroys that pool, and never one it did not create:
 
   ```bash
-  truncate -s 2G /tmp/pgzfs.img && zpool create pgzfstest /tmp/pgzfs.img
+  sudo env "PATH=$PATH" scripts/zfs-integration.sh
   ```
 
-  Then run the same e2e suite with `PGZFSD_ZFS=cli PGZFSD_POOL_ROOT=pgzfstest/pgzfsd`. Also confirm that clones are near-instant and nearly zero-size (`zfs list -o used,refer`).
+  The tests select real ZFS through `PGZFSD_TEST_ZFS_PARENT=<pool>/<dataset>`, an existing dataset. Each test creates its own uniquely named dataset below it, refuses one that already exists, and destroys only that one. If the variable is set but the dataset is unusable, the tests fail rather than fall back to the fake. Fault injection (failed clones, destroys and mounts; pauses that simulate crashes) wraps either backend, so the same tests run on both. Afterwards, check by hand that clones are near-instant and nearly zero-size (`zfs list -o used,refer`).
 - **Manual smoke test** via the CLI against a running daemon. Assuming the default unit setup, enable the service with:
 
   ```bash

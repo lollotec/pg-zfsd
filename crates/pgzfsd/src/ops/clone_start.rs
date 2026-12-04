@@ -14,7 +14,7 @@ use crate::pg::cluster::{Cluster, StopMode};
 use crate::pg::settings;
 use crate::pg::sql::{quote_ident, quote_literal};
 use crate::state::{InstanceRecord, TemplateRecord};
-use crate::zfs::{props, Zfs};
+use crate::zfs::{props, DatasetInfo, Zfs};
 use crate::{Error, Result};
 
 /// Why [`Daemon::clone_and_start`] failed, and whether everything it created is gone again.
@@ -43,6 +43,17 @@ pub enum OwnDataset {
     Present { mountpoint: Option<PathBuf>, mounted: bool },
 }
 
+impl OwnDataset {
+    /// Classify the listed entry (if any) at `inst`'s dataset name.
+    pub fn of(inst: &InstanceRecord, info: Option<DatasetInfo>) -> Self {
+        match info {
+            None => Self::Missing,
+            Some(info) if info.user_props.get(props::ID) != Some(&inst.id.to_string()) => Self::Foreign,
+            Some(info) => Self::Present { mountpoint: info.mountpoint, mounted: info.mounted },
+        }
+    }
+}
+
 impl<Z: Zfs> Daemon<Z> {
     /// Look up `inst`'s dataset, checking its `pgzfsd:id` tag.
     pub async fn own_dataset(&self, inst: &InstanceRecord) -> Result<OwnDataset> {
@@ -52,13 +63,29 @@ impl<Z: Zfs> Daemon<Z> {
             Err(Error::DatasetNotFound(_)) => return Ok(OwnDataset::Missing),
             Err(e) => return Err(e),
         };
-        let Some(info) = list.into_iter().find(|d| d.name == dataset) else {
-            return Ok(OwnDataset::Missing);
-        };
-        if info.user_props.get(props::ID) != Some(&inst.id.to_string()) {
-            return Ok(OwnDataset::Foreign);
+        Ok(OwnDataset::of(inst, list.into_iter().find(|d| d.name == dataset)))
+    }
+
+    /// `dataset`'s mountpoint, provided it is mounted. An unmounted dataset gets one
+    /// `zfs mount`; a bare mountpoint directory is never returned (anything written there would
+    /// be hidden by, or block, the real mount).
+    pub(crate) async fn mounted_mountpoint(&self, dataset: &str) -> Result<PathBuf> {
+        let mut tried_mount = false;
+        loop {
+            let info = self.dataset_info(dataset).await?.ok_or_else(|| Error::DatasetNotFound(dataset.to_owned()))?;
+            match (info.mountpoint, info.mounted) {
+                (None, _) => return Err(Error::Zfs(format!("{dataset} has no mountpoint"))),
+                (Some(mp), true) => return Ok(mp),
+                (Some(_), false) if !tried_mount => {
+                    tried_mount = true;
+                    tracing::warn!(%dataset, "dataset not mounted; mounting");
+                    if let Err(e) = self.zfs.mount(dataset).await {
+                        return Err(Error::Zfs(format!("{dataset} is not mounted, and mounting failed: {e}")));
+                    }
+                }
+                (Some(_), false) => return Err(Error::Zfs(format!("{dataset} is still not mounted after zfs mount"))),
+            }
         }
-        Ok(OwnDataset::Present { mountpoint: info.mountpoint, mounted: info.mounted })
     }
 
     /// Check that `template` can be cloned now: binaries of its major version and a `@ready`

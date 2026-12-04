@@ -12,13 +12,13 @@ use pgzfsd::pg::binaries::PgBinaries;
 use pgzfsd::pg::cluster::{Cluster, ClusterLayout, InitdbOptions, StopMode};
 use pgzfsd::pg::runas::OsUser;
 use pgzfsd::pg::settings;
-use pgzfsd::zfs::fake::FakeZfs;
-use pgzfsd::zfs::{DatasetInfo, Zfs};
+use pgzfsd::zfs::{AnyZfs, DatasetInfo, Zfs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub mod env;
+pub mod pool;
 
 pub const PG_MAJOR: u32 = 16;
 pub const TIMEOUT: Duration = Duration::from_secs(60);
@@ -150,6 +150,11 @@ pub struct Faults {
     pub clone_paused: tokio::sync::Notify,
     /// Datasets `list` reports as not mounted, until a (non-failing) `mount`.
     pub unmounted: std::sync::Mutex<BTreeSet<String>>,
+    /// Datasets created or cloned while set are added to `unmounted` (as `zfs create` and
+    /// `zfs clone` do when mounting fails: they still exit 0).
+    pub unmount_new: AtomicBool,
+    /// Calls to `list` so far.
+    pub list_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl Faults {
@@ -161,37 +166,43 @@ impl Faults {
     }
 }
 
-/// FakeZfs with injectable faults, to exercise failure, crash and recovery paths.
+/// A backend (FakeZfs or, on a real pool, CliZfs) with injectable faults, to exercise failure,
+/// crash and recovery paths.
 #[derive(Debug, Clone)]
 pub struct FlakyZfs {
-    pub inner: FakeZfs,
+    pub inner: AnyZfs,
     pub faults: Arc<Faults>,
 }
 
 impl FlakyZfs {
-    pub fn new(inner: FakeZfs) -> Self {
-        Self::with_faults(inner, Default::default())
-    }
-
-    pub fn with_faults(inner: FakeZfs, faults: Arc<Faults>) -> Self {
+    pub fn with_faults(inner: AnyZfs, faults: Arc<Faults>) -> Self {
         Self { inner, faults }
     }
 
     pub fn set_fail_destroy(&self, fail: bool) {
         Faults::set(&self.faults.fail_destroy, fail);
     }
-}
 
-impl std::ops::Deref for FlakyZfs {
-    type Target = FakeZfs;
-    fn deref(&self) -> &Self::Target {
-        &self.inner
+    /// A property's value: locally set (FakeZfs) or effective (`zfs get`).
+    pub async fn prop(&self, dataset: &str, key: &str) -> Option<String> {
+        match &self.inner {
+            AnyZfs::Fake(z) => z.prop(dataset, key).await,
+            AnyZfs::Cli(z) => z.get(dataset, key).await.ok(),
+        }
+    }
+
+    fn created(&self, dataset: &str) {
+        if self.faults.unmount_new.load(Ordering::SeqCst) {
+            self.faults.unmount(dataset);
+        }
     }
 }
 
 impl Zfs for FlakyZfs {
     async fn create(&self, d: &str, p: &BTreeMap<String, String>) -> pgzfsd::Result<()> {
-        self.inner.create(d, p).await
+        self.inner.create(d, p).await?;
+        self.created(d);
+        Ok(())
     }
     async fn snapshot(&self, s: &str) -> pgzfsd::Result<()> {
         self.inner.snapshot(s).await
@@ -201,6 +212,7 @@ impl Zfs for FlakyZfs {
             return Err(pgzfsd::Error::Zfs(format!("cannot create '{t}': injected failure")));
         }
         self.inner.clone_snapshot(s, t, p).await?;
+        self.created(t);
         if self.faults.pause_after_clone.load(Ordering::SeqCst) {
             self.faults.clone_paused.notify_one();
             std::future::pending::<()>().await;
@@ -224,6 +236,7 @@ impl Zfs for FlakyZfs {
         self.inner.mount(d).await
     }
     async fn list(&self, r: &str) -> pgzfsd::Result<Vec<DatasetInfo>> {
+        self.faults.list_calls.fetch_add(1, Ordering::SeqCst);
         let unmounted = self.faults.unmounted.lock().unwrap().clone();
         let mut list = self.inner.list(r).await?;
         for d in &mut list {

@@ -12,6 +12,7 @@
 //! `restart_stable_secs` after a restart has its count reset. Attempts are persisted; the
 //! timing is in memory, so after a daemon restart the clocks start again.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,7 @@ use crate::daemon::Daemon;
 use crate::ops::clone_start::OwnDataset;
 use crate::ops::reconcile::ReconcileReport;
 use crate::state::{Desired, InstanceRecord};
-use crate::zfs::Zfs;
+use crate::zfs::{DatasetInfo, Zfs};
 use crate::Result;
 
 /// Backoff before restart attempt `n` (1-based): `base`, 2×, 4×, ... capped at 64× and at 60s.
@@ -64,23 +65,44 @@ impl<Z: Zfs> Daemon<Z> {
     pub async fn check_health(&self) -> Result<HealthReport> {
         let mut report = HealthReport::default();
         let supervised = |i: &InstanceRecord| i.status == InstanceStatus::Ready && i.desired == Desired::Running;
-        for inst in self.state.instances()?.into_iter().filter(supervised) {
+        let instances: Vec<InstanceRecord> = self.state.instances()?.into_iter().filter(supervised).collect();
+        if instances.is_empty() {
+            return Ok(report);
+        }
+        // One `zfs` listing per pass, not one per instance. It is taken before the instance
+        // locks, so it may be stale; check_one only trusts it for the healthy case.
+        let listing: Option<HashMap<String, DatasetInfo>> = match self.zfs.list(&self.cfg.instances_dataset()).await {
+            Ok(list) => Some(list.into_iter().map(|d| (d.name.clone(), d)).collect()),
+            Err(e) => {
+                tracing::warn!(error = %e, "listing instance datasets failed; checking one by one");
+                None
+            }
+        };
+        for inst in instances {
             let Some(_lock) = self.instance_locks.try_lock(&inst.name) else {
                 report.busy.push(inst.name);
                 continue;
             };
             // Re-read under the lock: it may have changed since the listing.
             let Some(inst) = self.state.instance(&inst.name)?.filter(supervised) else { continue };
-            if let Err(e) = self.check_one(&inst, &mut report).await {
+            let listed = listing.as_ref().map(|l| OwnDataset::of(&inst, l.get(&self.instance_dataset(&inst.name)).cloned()));
+            if let Err(e) = self.check_one(&inst, listed, &mut report).await {
                 tracing::warn!(instance = %inst.name, error = %e, "health check failed");
             }
         }
         Ok(report)
     }
 
-    async fn check_one(&self, inst: &InstanceRecord, report: &mut HealthReport) -> Result<()> {
+    /// `listed` is the instance's entry in this pass's listing, if there is one.
+    async fn check_one(&self, inst: &InstanceRecord, listed: Option<OwnDataset>, report: &mut HealthReport) -> Result<()> {
         let name = &inst.name;
-        let cluster = match self.own_dataset(inst).await? {
+        let own = match listed {
+            Some(own @ OwnDataset::Present { mountpoint: Some(_), mounted: true }) => own,
+            // Anything else is acted on, so look again: the listing predates the lock, and an
+            // operation that held it may have replaced the dataset since.
+            _ => self.own_dataset(inst).await?,
+        };
+        let cluster = match own {
             OwnDataset::Missing | OwnDataset::Foreign => {
                 let error = format!("dataset {} is missing", self.instance_dataset(name));
                 if self.state.transition(name, &[InstanceStatus::Ready], InstanceStatus::Lost, Some(&error))? {

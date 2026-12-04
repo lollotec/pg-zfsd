@@ -239,10 +239,11 @@ async fn daemon_binary_lifecycle() {
     let root = env.root.path();
     let socket = root.join("run/api.sock");
     let config = root.join("pgzfsd.toml");
+    let pool = common::pool::TestPool::new(&root.join("bin-zfs"), "tank/bin").await;
     std::fs::write(
         &config,
         format!(
-            r#"pool_root = "tank/bin"
+            r#"pool_root = "{pool_root}"
 state_dir = "{state}"
 pg_bin_dir = "{bin}"
 pg_major = {PG_MAJOR}
@@ -260,15 +261,13 @@ fsync = "off"
 [listen]
 unix = "{socket}"
 unix_group = "postgres"
-[zfs]
-backend = "fake"
-root = "{fake}"
-"#,
+{zfs}"#,
             state = root.join("bin-state").display(),
             bin = pg_bin_dir().display(),
             imports = env.imports().display(),
             socket = socket.display(),
-            fake = root.join("bin-zfs").display(),
+            pool_root = pool.pool_root,
+            zfs = pool.config_table(),
         ),
     )
     .unwrap();
