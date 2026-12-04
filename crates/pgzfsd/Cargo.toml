@@ -13,6 +13,8 @@ pgzfs-types.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 nix.workspace = true
+postgres-protocol.workspace = true
+rand.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,7 +25,7 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-# Added as milestones land (see docs/DESIGN.md §8): rand (M2), axum/hyper (M4).
+# Added as milestones land (see docs/DESIGN.md §8): axum/hyper (M4).
 
 [dev-dependencies]
 tempfile.workspace = true

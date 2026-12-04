@@ -21,6 +21,31 @@ pub fn validate_name(name: &str) -> Result<()> {
     }
 }
 
+const NAME_SUFFIX_LEN: usize = 6;
+const LOWER_ALNUM: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+const PASSWORD_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+pub const PASSWORD_LEN: usize = 32;
+
+fn random_string(alphabet: &[u8], len: usize) -> String {
+    use rand::RngExt as _;
+    let mut rng = rand::rng();
+    (0..len).map(|_| alphabet[rng.random_range(0..alphabet.len())] as char).collect()
+}
+
+/// `<template>-<6 random [a-z0-9]>`, truncating the template part to stay within
+/// [`MAX_NAME_LEN`]. Always valid if `template` is.
+pub fn generate_instance_name(template: &str) -> String {
+    let prefix_len = MAX_NAME_LEN - NAME_SUFFIX_LEN - 1;
+    let prefix = template[..template.len().min(prefix_len)].trim_end_matches('-');
+    format!("{prefix}-{}", random_string(LOWER_ALNUM, NAME_SUFFIX_LEN))
+}
+
+/// A 32-character alphanumeric password (~190 bits) from a cryptographically secure RNG.
+/// Alphanumeric so it needs no escaping in a `DATABASE_URL`.
+pub fn generate_password() -> String {
+    random_string(PASSWORD_CHARS, PASSWORD_LEN)
+}
+
 /// Linux `sun_path` is 108 bytes including the trailing NUL.
 pub const MAX_SOCKET_PATH: usize = 107;
 
@@ -73,6 +98,19 @@ mod tests {
         for n in ["", "1abc", "-a", "Abc", "a_b", "a.b", "a/b", "a b", &too_long] {
             assert!(validate_name(n).is_err(), "{n}");
         }
+    }
+
+    #[test]
+    fn generated_names_and_passwords() {
+        for template in ["app", "a", &"x".repeat(40), &format!("{}-y", "x".repeat(32))] {
+            let n = generate_instance_name(template);
+            validate_name(&n).unwrap_or_else(|_| panic!("{n} from {template}"));
+        }
+        assert_ne!(generate_instance_name("app"), generate_instance_name("app"));
+        let pw = generate_password();
+        assert_eq!(pw.len(), PASSWORD_LEN);
+        assert!(pw.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_ne!(pw, generate_password());
     }
 
     #[test]

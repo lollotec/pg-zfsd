@@ -2,8 +2,8 @@ use std::os::unix::fs::PermissionsExt;
 
 use super::*;
 
-fn limits() -> Limits {
-    Limits { port_range: 6000..=6002, max_instances: 10 }
+fn limits() -> Limits<'static> {
+    Limits { port_range: 6000..=6002, max_instances: 10, port_usable: &|_| true }
 }
 
 /// Import and publish a template named `name` created at `at`; returns its id.
@@ -169,8 +169,19 @@ fn create_instance_checks_and_allocates() {
     assert!(!s.delete_instance("a").unwrap());
     assert_eq!(s.create_instance(&new_instance("d", "app"), &limits()).unwrap().port, 6000);
 
-    let tight = Limits { port_range: 7000..=7100, max_instances: 3 };
+    let tight = Limits { port_range: 7000..=7100, max_instances: 3, port_usable: &|_| true };
     assert!(matches!(s.create_instance(&new_instance("e", "app"), &tight), Err(Error::InstanceLimit(3))));
+}
+
+#[test]
+fn ports_busy_on_the_host_are_skipped() {
+    let s = State::open_in_memory().unwrap();
+    import(&s, "app", 1);
+    let busy = Limits { port_usable: &|p| p != 6000, ..limits() };
+    assert_eq!(s.create_instance(&new_instance("a", "app"), &busy).unwrap().port, 6001);
+    assert_eq!(s.create_instance(&new_instance("b", "app"), &busy).unwrap().port, 6002);
+    assert!(matches!(s.create_instance(&new_instance("c", "app"), &busy), Err(Error::PortsExhausted)));
+    assert_eq!(s.create_instance(&new_instance("c", "app"), &limits()).unwrap().port, 6000);
 }
 
 #[test]

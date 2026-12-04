@@ -27,6 +27,8 @@ pub struct DatasetInfo {
 }
 
 /// Dataset operations the daemon needs. All take full dataset names (`pool/pgzfsd/instances/x`).
+/// Operations on a missing dataset or snapshot fail with [`crate::Error::DatasetNotFound`]
+/// (except `destroy_recursive`, where it is a no-op).
 pub trait Zfs: Send + Sync {
     fn create(
         &self,

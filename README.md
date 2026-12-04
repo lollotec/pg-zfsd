@@ -7,8 +7,10 @@ from ZFS copy-on-write clones of the latest imported template database.
 pg_dump file ──import──▶ templates/<id>@ready ──zfs clone──▶ instances/<name> ──▶ DATABASE_URL
 ```
 
-**Status:** M1 of five milestones is done: ZFS abstraction with a directory-backed fake,
-PostgreSQL process control, and the SQLite state layer. The daemon does not serve requests yet.
+**Status:** M1 and M2 of five milestones are done: import, provision and destroy work as a
+library, tested end to end against real PostgreSQL with a directory-backed ZFS stand-in. The
+daemon does not serve requests yet (HTTP API and CLI are M4), and nothing has run on real ZFS
+(M5).
 The architecture is described in [docs/DESIGN.md](docs/DESIGN.md); milestones are in §9.
 
 ## Layout

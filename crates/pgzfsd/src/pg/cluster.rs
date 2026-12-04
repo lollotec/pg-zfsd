@@ -78,6 +78,9 @@ pub struct RestoreOptions {
     pub jobs: u32,
     /// Tolerate restore errors (DESIGN.md §4 Import); they are returned as warnings.
     pub allow_errors: bool,
+    /// A `pg_restore -L` list selecting the entries to restore (see [`super::toc`]). Must be
+    /// readable by the OS user.
+    pub list: Option<PathBuf>,
     pub timeout: Duration,
 }
 
@@ -340,12 +343,26 @@ impl Cluster {
         Ok(client)
     }
 
-    /// `pg_restore --list`: fails fast on unreadable dumps, e.g. from a newer `pg_dump`.
-    pub async fn check_dump(&self, dump: &Path) -> Result<()> {
+    /// The dump's table of contents (`pg_restore --list`), read as the OS user. Fails fast on
+    /// dumps that are unreadable, e.g. from a newer `pg_dump`, or not readable by that user.
+    pub async fn read_toc(&self, dump: &Path) -> Result<String> {
         let mut cmd = self.user.command(self.bins.tool("pg_restore"), &self.layout.root);
         cmd.arg("--list").arg(dump);
-        runas::run(cmd, "pg_restore --list", Duration::from_secs(300)).await?;
-        Ok(())
+        let out = runas::run(cmd, "pg_restore --list", Duration::from_secs(300)).await?;
+        String::from_utf8(out.stdout).map_err(|_| Error::Postgres("pg_restore --list output is not UTF-8".into()))
+    }
+
+    /// The "Database cluster state" reported by `pg_controldata`, e.g. `shut down` after a clean
+    /// shutdown or `in production` while running (or after a crash).
+    pub async fn control_state(&self) -> Result<String> {
+        let mut cmd = self.user.command(self.bins.tool("pg_controldata"), &self.layout.root);
+        cmd.arg("-D").arg(self.layout.pgdata());
+        let out = runas::run(cmd, "pg_controldata", Duration::from_secs(30)).await?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .find_map(|l| l.strip_prefix("Database cluster state:"))
+            .map(|v| v.trim().to_owned())
+            .ok_or_else(|| Error::Postgres("pg_controldata did not report the cluster state".into()))
     }
 
     /// `pg_restore --no-owner --no-privileges --role=<role> -j N [--exit-on-error]` into a
@@ -364,6 +381,9 @@ impl Cluster {
             .arg(format!("--jobs={}", opts.jobs.max(1)));
         if !opts.allow_errors {
             cmd.arg("--exit-on-error");
+        }
+        if let Some(list) = &opts.list {
+            cmd.arg("--use-list").arg(list);
         }
         cmd.arg(dump);
 

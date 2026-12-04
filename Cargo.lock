@@ -622,6 +622,8 @@ dependencies = [
  "clap",
  "nix",
  "pgzfs-types",
+ "postgres-protocol",
+ "rand",
  "rusqlite",
  "serde",
  "serde_json",

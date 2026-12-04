@@ -111,10 +111,11 @@ pub struct NewInstance {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone)]
-pub struct Limits {
+pub struct Limits<'a> {
     pub port_range: RangeInclusive<u16>,
     pub max_instances: usize,
+    /// Extra check for a candidate port, e.g. [`crate::ports::tcp_port_free`].
+    pub port_usable: &'a (dyn Fn(u16) -> bool + Sync),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,7 +322,7 @@ impl State {
     /// The provision transaction (DESIGN.md §4): check limits and the name, resolve the head of
     /// `template_name`, allocate a port, and insert the row (status `provisioning`) referencing
     /// that template, all under one write lock, so GC can't remove the template in between.
-    pub fn create_instance(&self, new: &NewInstance, limits: &Limits) -> Result<InstanceRecord> {
+    pub fn create_instance(&self, new: &NewInstance, limits: &Limits<'_>) -> Result<InstanceRecord> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM instances", [], |r| r.get(0))?;
@@ -338,7 +339,7 @@ impl State {
             let ports = stmt.query_map([], |r| r.get::<_, u16>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
             ports
         };
-        let port = crate::ports::allocate(&limits.port_range, &used)?;
+        let port = crate::ports::allocate(&limits.port_range, &used, limits.port_usable)?;
         tx.execute(
             &format!("INSERT INTO instances ({INSTANCE_COLS}) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, NULL, 0, NULL, ?9, ?10)"),
             params![

@@ -98,3 +98,35 @@ pub async fn stop(c: &Cluster) {
     c.stop(StopMode::Fast, TIMEOUT).await.unwrap();
     assert_eq!(c.running_pid().unwrap(), None);
 }
+
+/// SIGKILL-free cleanup for a failed test: `pg_ctl stop -m immediate` every data directory found
+/// (at any depth) under `root`.
+pub fn stop_all_under(root: &Path) {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() && !p.is_symlink() {
+                if p.join("postmaster.pid").exists() {
+                    out.push(p.clone());
+                }
+                walk(&p, out);
+            }
+        }
+    }
+    let mut dirs = Vec::new();
+    walk(root, &mut dirs);
+    let user = pg_user();
+    for d in dirs {
+        let _ = std::process::Command::new(pg_bin_dir().join("pg_ctl"))
+            .args(["stop", "-m", "immediate", "-w", "-D"])
+            .arg(&d)
+            .current_dir("/")
+            .env_clear()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .uid(user.uid)
+            .gid(user.gid)
+            .status();
+    }
+}

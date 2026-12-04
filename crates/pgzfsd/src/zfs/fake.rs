@@ -180,7 +180,7 @@ fn check_new_dataset(meta: &Meta, dataset: &str) -> Result<()> {
 }
 
 fn not_found(dataset: &str) -> Error {
-    Error::Zfs(format!("cannot open '{dataset}': dataset does not exist"))
+    Error::DatasetNotFound(dataset.to_owned())
 }
 
 fn in_tree(name: &str, root: &str) -> bool {

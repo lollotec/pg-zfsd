@@ -1,0 +1,138 @@
+//! The daemon's shared context: configuration, backends, state and locks. Lifecycle operations
+//! are methods on [`Daemon`], implemented in [`crate::ops`].
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+use crate::config::Config;
+use crate::locks::KeyedLocks;
+use crate::pg::binaries::PgBinaries;
+use crate::pg::cluster::{Cluster, ClusterLayout};
+use crate::pg::runas::OsUser;
+use crate::pg::settings;
+use crate::state::{InstanceRecord, State};
+use crate::zfs::Zfs;
+use crate::{names, Error, Result};
+
+pub struct Daemon<Z> {
+    pub cfg: Config,
+    pub zfs: Z,
+    pub state: State,
+    pub bins: PgBinaries,
+    pub user: OsUser,
+    pub(crate) instance_locks: KeyedLocks,
+    /// Per template name: one import at a time per name.
+    pub(crate) import_locks: KeyedLocks,
+    /// Imports run one at a time overall (DESIGN.md §4).
+    pub(crate) import_slots: Semaphore,
+    pub(crate) provision_slots: Semaphore,
+    clock: fn() -> i64,
+}
+
+fn system_clock() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+impl<Z: Zfs> Daemon<Z> {
+    /// Open state, check the Postgres binaries, and create the base datasets if missing.
+    pub async fn open(cfg: Config, zfs: Z) -> Result<Self> {
+        for dir in [cfg.state_dir.clone(), cfg.logs_dir()] {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let state = State::open(&cfg.state_db())?;
+        let user = OsUser::lookup(&cfg.os_user)?;
+        let bins = PgBinaries::new(&cfg.pg_bin_dir, cfg.pg_major);
+        bins.verify(&user).await?;
+        let daemon = Self {
+            instance_locks: KeyedLocks::default(),
+            import_locks: KeyedLocks::default(),
+            import_slots: Semaphore::new(1),
+            provision_slots: Semaphore::new(cfg.max_concurrent_provisions),
+            clock: system_clock,
+            cfg,
+            zfs,
+            state,
+            bins,
+            user,
+        };
+        daemon.ensure_datasets().await?;
+        let instances = daemon.zfs.mountpoint(&daemon.cfg.instances_dataset()).await?;
+        names::check_socket_path_fits(&instances)?;
+        Ok(daemon)
+    }
+
+    /// Replace the clock (seconds since the epoch), for tests of time-based behaviour.
+    pub fn with_clock(mut self, clock: fn() -> i64) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
+    async fn ensure_datasets(&self) -> Result<()> {
+        let none = BTreeMap::new();
+        for (dataset, props) in [
+            (self.cfg.pool_root.clone(), &self.cfg.pool_root_props),
+            (self.cfg.templates_dataset(), &none),
+            (self.cfg.instances_dataset(), &none),
+        ] {
+            match self.zfs.mountpoint(&dataset).await {
+                Ok(_) => {}
+                Err(Error::DatasetNotFound(_)) => {
+                    tracing::info!(%dataset, "creating dataset");
+                    self.zfs.create(&dataset, props).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn instance_dataset(&self, name: &str) -> String {
+        format!("{}/{name}", self.cfg.instances_dataset())
+    }
+
+    pub fn template_dataset(&self, id: Uuid) -> String {
+        format!("{}/{id}", self.cfg.templates_dataset())
+    }
+
+    pub fn cluster_at(&self, mountpoint: &Path) -> Cluster {
+        Cluster::new(self.bins.clone(), self.user.clone(), ClusterLayout::new(mountpoint))
+    }
+
+    pub(crate) fn hba(&self) -> String {
+        settings::render_hba(&self.cfg.app_database, &self.cfg.app_role, &self.cfg.hba_allowed_cidrs)
+    }
+
+    pub(crate) fn ident(&self) -> String {
+        settings::render_ident(&self.cfg.os_user)
+    }
+
+    pub(crate) fn start_timeout(&self) -> Duration {
+        Duration::from_secs(self.cfg.pg_start_timeout_secs)
+    }
+
+    pub(crate) fn stop_timeout(&self) -> Duration {
+        Duration::from_secs(self.cfg.pg_stop_timeout_secs)
+    }
+
+    /// `postgres://<app_role>:<password>@<advertise_host>:<port>/<app_database>`. The role and
+    /// database are validated identifiers and passwords are alphanumeric, so nothing needs
+    /// percent-encoding.
+    pub fn database_url(&self, inst: &InstanceRecord) -> String {
+        let host = &self.cfg.advertise_host;
+        let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.clone() };
+        format!(
+            "postgres://{}:{}@{host}:{}/{}",
+            self.cfg.app_role, inst.password, inst.port, self.cfg.app_database
+        )
+    }
+}

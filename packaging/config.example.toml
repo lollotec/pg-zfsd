@@ -16,8 +16,12 @@ instance_refquota = "20G"
 start = 6000
 end = 6999
 
-# Extensions created as superuser in each template before pg_restore runs.
+# Extensions a dump may use; created as superuser before pg_restore runs. A dump needing any
+# other extension fails to import.
 # template_extensions = ["postgis", "pg_trgm"]
+
+# SQL files run as superuser in the app database after the restore (e.g. anonymisation).
+# post_restore_sql = ["/etc/pgzfsd/anonymise.sql"]
 
 # Per-instance postgres -c settings. Uncomment to override the ephemeral defaults
 # (fsync/synchronous_commit/full_page_writes off: fast, NOT crash-safe).

@@ -43,6 +43,9 @@ pub fn instance_settings(
     s
 }
 
+/// Port of the socket-only cluster used while importing (it only names the socket file).
+pub const IMPORT_PORT: u16 = 5432;
+
 /// Settings for the socket-only cluster used while importing a template.
 pub fn import_settings(socket_dir: &Path, conf_dir: &Path) -> BTreeMap<String, String> {
     let profile = [
@@ -57,8 +60,7 @@ pub fn import_settings(socket_dir: &Path, conf_dir: &Path) -> BTreeMap<String, S
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .collect();
-    // Port is irrelevant with listen_addresses='' but still names the socket file.
-    instance_settings(5432, socket_dir, conf_dir, "", &profile)
+    instance_settings(IMPORT_PORT, socket_dir, conf_dir, "", &profile)
 }
 
 /// Render settings into one `pg_ctl -o` argument: `-c 'k=v' -c 'k=v' ...`.

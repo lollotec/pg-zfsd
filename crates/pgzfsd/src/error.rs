@@ -8,6 +8,8 @@ pub enum Error {
     InvalidName(String),
     #[error("import path {0:?} is outside the configured import_dir")]
     ImportPathOutsideRoot(PathBuf),
+    #[error("dump rejected: {0}")]
+    DumpRejected(String),
     #[error("no ready template named {0:?}")]
     NoTemplate(String),
     #[error("instance {0:?} not found")]
@@ -22,6 +24,10 @@ pub enum Error {
     InvalidState(String),
     #[error("template requires PostgreSQL {template}, but binaries serve {binaries}")]
     PgMajorMismatch { template: u32, binaries: u32 },
+    /// The dataset or snapshot does not exist. Typed so callers can treat it as "already gone"
+    /// without matching on message text, which differs between backends.
+    #[error("zfs: {0} does not exist")]
+    DatasetNotFound(String),
     #[error("zfs: {0}")]
     Zfs(String),
     #[error("postgres: {0}")]

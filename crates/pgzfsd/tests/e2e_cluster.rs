@@ -191,8 +191,8 @@ async fn restore_round_trip() {
     // Garbage is rejected by the fail-fast check.
     let garbage = root.path().join("garbage.dump");
     std::fs::write(&garbage, b"PGDMP not really").unwrap();
-    assert!(dst.check_dump(&garbage).await.is_err());
-    dst.check_dump(&dump).await.unwrap();
+    assert!(dst.read_toc(&garbage).await.is_err());
+    assert!(dst.read_toc(&dump).await.unwrap().contains("TABLE public items"));
 
     let opts = RestoreOptions {
         port: 5432,
@@ -200,6 +200,7 @@ async fn restore_round_trip() {
         role: "app".into(),
         jobs: 2,
         allow_errors: false,
+        list: None,
         timeout: TIMEOUT,
     };
     assert_eq!(dst.restore(&dump, &opts).await.unwrap(), Vec::<String>::new());
@@ -253,6 +254,7 @@ async fn fake_zfs_clones_are_isolated_clusters() {
         .await
         .unwrap();
     stop(&t).await;
+    assert_eq!(t.control_state().await.unwrap(), "shut down");
     zfs.snapshot("tank/p/t/v1@ready").await.unwrap();
 
     // Two clones, each with its own fix-ups and port, running at once.
