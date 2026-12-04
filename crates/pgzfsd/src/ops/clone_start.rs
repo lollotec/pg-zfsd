@@ -23,7 +23,8 @@ pub(crate) struct StartFailure {
     pub error: Error,
     /// `Some` when undoing the clone failed too: a dataset (and maybe a server) is left behind,
     /// so the instance row must stay for a later destroy to retry.
-    pub cleanup_error: Option<Error>,
+    /// Boxed: two `Error`s would make every `Result` carrying this one large.
+    pub cleanup_error: Option<Box<Error>>,
 }
 
 impl From<Error> for StartFailure {
@@ -123,7 +124,7 @@ impl<Z: Zfs> Daemon<Z> {
             return Ok(());
         };
         tracing::warn!(instance = %inst.name, %error, "start failed; destroying the new clone");
-        let cleanup_error = self.stop_and_destroy_own(inst, StopMode::Immediate).await.err();
+        let cleanup_error = self.stop_and_destroy_own(inst, StopMode::Immediate).await.err().map(Box::new);
         if let Some(ce) = &cleanup_error {
             tracing::error!(instance = %inst.name, error = %ce, "cleanup of failed clone failed");
         }

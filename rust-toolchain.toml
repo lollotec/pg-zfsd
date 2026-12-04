@@ -1,0 +1,6 @@
+# The toolchain CI uses (rustup installs it on first use). Bump deliberately: new clippy lints
+# arrive with new releases and CI denies warnings.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

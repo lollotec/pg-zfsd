@@ -1,7 +1,8 @@
 # Runs the ZFS backend contract suite and the end-to-end tests against real ZFS (CliZfs) on a
 # GitHub-hosted runner, via scripts/zfs-integration.sh: a throwaway file-backed pool, created
-# and destroyed by the script. On PostgreSQL 18 (the oldest supported) and the newest release. Needs the zfs kernel module, which Ubuntu ships for its kernels;
-# if the runner's kernel has none, the "Load ZFS" step fails and says so.
+# and destroyed by the script. On PostgreSQL 18 (the oldest supported) and the newest release.
+# Needs the zfs kernel module, which Ubuntu ships for its kernels; if the runner's kernel has
+# none, the "Load ZFS" step fails and says so.
 name: zfs-integration
 
 on:
@@ -11,6 +12,8 @@ on:
       - "crates/**"
       - "scripts/zfs-integration.sh"
       - "scripts/install-postgres.sh"
+      - "scripts/ci-annotate-tests.sh"
+      - "rust-toolchain.toml"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/zfs-integration.yml"
@@ -19,6 +22,8 @@ on:
       - "crates/**"
       - "scripts/zfs-integration.sh"
       - "scripts/install-postgres.sh"
+      - "scripts/ci-annotate-tests.sh"
+      - "rust-toolchain.toml"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/zfs-integration.yml"
@@ -27,8 +32,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: zfs-integration-${{ github.ref }}
+  group: zfs-integration-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
+
+defaults:
+  run:
+    # Explicitly bash: GitHub then adds -o pipefail, so `... | tee` fails when the tests do.
+    shell: bash
 
 jobs:
   real-zfs:
@@ -58,13 +68,14 @@ jobs:
           test -e /dev/zfs
           zfs version
 
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          cargo --version
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
 
       - name: Real-ZFS tests
         run: |
           sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
-            PGZFSD_TEST_PG_MAJOR=${{ matrix.pg }} scripts/zfs-integration.sh
+            PGZFSD_TEST_PG_MAJOR=${{ matrix.pg }} scripts/zfs-integration.sh 2>&1 | tee "$RUNNER_TEMP/test.log"
+
+      - name: Annotate results
+        if: always()
+        run: scripts/ci-annotate-tests.sh "real ZFS (PostgreSQL ${{ matrix.pg }})" "$RUNNER_TEMP/test.log"

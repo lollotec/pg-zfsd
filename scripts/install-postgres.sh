@@ -4,6 +4,9 @@
 #
 #   sudo scripts/install-postgres.sh 18
 set -euo pipefail
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    trap 'echo "::error title=install-postgres.sh::line $LINENO: \`$BASH_COMMAND\` failed"' ERR
+fi
 
 major=${1:?usage: install-postgres.sh <major version, 18 or later>}
 if [ "$major" -lt 18 ]; then
@@ -23,4 +26,8 @@ else
 fi
 apt-get install -y -q "postgresql-$major"
 id postgres
-"/usr/lib/postgresql/$major/bin/postgres" --version
+version=$("/usr/lib/postgresql/$major/bin/postgres" --version)
+echo "$version"
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    echo "::notice title=PostgreSQL::$version"
+fi
