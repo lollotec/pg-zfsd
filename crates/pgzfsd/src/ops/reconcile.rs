@@ -5,8 +5,12 @@
 //!   `failed` ones whose dataset is still there → destroy it; `gc` ones are finished by GC
 //! - instances `provisioning` → destroy, delete the row (the client never got an answer)
 //! - `destroying` → finish; `refreshing` → redo from `pending_source`
-//! - `ready`/`stopped`: no dataset of ours → `lost`; server running → adopt; otherwise start it
-//!   if it should run (after one `zfs mount` if unmounted; never on a bare mountpoint)
+//! - `ready`/`stopped`: no dataset of ours → `lost`; server running → adopt; otherwise, if it
+//!   should run, hand it to the supervisor, which starts it on its first pass (without backoff)
+//!   and retries with backoff and a cap like any other restart. Reconciliation itself starts
+//!   nothing, so the API comes up without waiting for every instance after a host reboot, and
+//!   a single failed start (a port briefly taken, a slow recovery) is retried rather than
+//!   final
 //! - tagged datasets without a row are orphans: reported, and with `orphan_policy = "destroy"`
 //!   destroyed (instances first, then templates), except when state has no rows at all, which
 //!   more likely means the wrong `state_dir` than a world of orphans. Untagged datasets are
@@ -37,9 +41,10 @@ pub struct ReconcileReport {
     pub refreshes_redone: Vec<String>,
     /// Servers found running and kept.
     pub adopted: Vec<String>,
-    pub started: Vec<String>,
+    /// Not running but should be: left to the supervisor to start.
+    pub to_supervisor: Vec<String>,
     pub lost: Vec<String>,
-    /// Instances that could not be recovered: `(name, error)`; they are now `failed`.
+    /// Interrupted refreshes that could not be redone: `(name, error)`; they are now `failed`.
     pub failed: Vec<(String, String)>,
     /// Tagged datasets with no matching row.
     pub orphans: Vec<String>,
@@ -146,19 +151,10 @@ impl<Z: Zfs> Daemon<Z> {
                     tracing::info!(instance = %name, "adopting running server");
                     report.adopted.push(name.clone());
                 } else if inst.desired == Desired::Running {
-                    match self.start_instance(inst).await {
-                        Ok(()) => {
-                            self.state.set_instance_status(name, InstanceStatus::Ready, None)?;
-                            tracing::info!(instance = %name, "started");
-                            report.started.push(name.clone());
-                        }
-                        Err(e) => {
-                            let error = format!("could not start at daemon startup: {e}");
-                            self.state.set_instance_status(name, InstanceStatus::Failed, Some(&error))?;
-                            tracing::error!(instance = %name, %error, "instance failed");
-                            report.failed.push((name.clone(), error));
-                        }
-                    }
+                    self.state.transition(name, &[InstanceStatus::Stopped], InstanceStatus::Ready, None)?;
+                    self.hand_over(name);
+                    tracing::info!(instance = %name, "not running; the supervisor will start it");
+                    report.to_supervisor.push(name.clone());
                 }
             }
             InstanceStatus::Failed | InstanceStatus::Lost => {}

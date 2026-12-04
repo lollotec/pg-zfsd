@@ -281,11 +281,12 @@ async fn reconcile_finishes_interrupted_operations() {
     std::fs::remove_file(&hook).unwrap();
 }
 
-/// After a restart (or host reboot): running servers are adopted, stopped ones started, missing
-/// datasets reported lost, unmountable ones failed, and orphans reported but kept.
+/// After a restart (or host reboot): running servers are adopted, stopped ones handed to the
+/// supervisor (which starts them at once, or gives up on unmountable ones), missing datasets
+/// reported lost, and orphans reported but kept.
 #[tokio::test(flavor = "multi_thread")]
-async fn reconcile_adopts_starts_and_reports() {
-    let mut env = Env::new(17200, "", "").await;
+async fn reconcile_adopts_hands_over_and_reports() {
+    let mut env = Env::new(17200, "max_restart_attempts = 1", "").await;
     env.make_dump("seven.dump", SHOP_V2).await;
     env.import("app", "seven.dump").await.unwrap();
     let d = Arc::clone(env.d());
@@ -315,11 +316,16 @@ async fn reconcile_adopts_starts_and_reports() {
     let d = env.d();
     let report = d.recover().await.unwrap();
     assert_eq!(report.adopted, ["live"]);
-    assert_eq!(report.started, ["reboot"]);
+    assert_eq!(report.to_supervisor, ["reboot", "unm"]);
     assert_eq!(report.lost, ["gone"]);
-    assert_eq!(report.failed.len(), 1, "{report:?}");
-    assert_eq!(report.failed[0].0, "unm");
-    assert!(report.failed[0].1.contains("mount"), "{report:?}");
+    assert!(report.failed.is_empty(), "{report:?}");
+    // Reconciliation started nothing; the supervisor's first pass does, without a backoff.
+    assert!(connect(&urls["reboot"]).await.is_err());
+    let health = d.check_health().await.unwrap();
+    assert_eq!(health.restarted, ["reboot"]);
+    assert_eq!(health.gave_up, ["unm"]);
+    let error = d.state.instance("unm").unwrap().unwrap().error.unwrap();
+    assert!(error.contains("mount"), "{error}");
     assert_eq!(report.orphans, [ghost.clone(), stray.clone()]);
     assert_eq!(report.unmanaged, std::slice::from_ref(&manual));
     assert!(report.orphans_destroyed.is_empty() && report.errors.is_empty(), "{report:?}");

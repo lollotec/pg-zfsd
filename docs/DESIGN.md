@@ -145,7 +145,7 @@ A background task (every `reap_interval_secs`) destroys instances past `expires_
 1. Load the config and open SQLite.
 Reconciliation (`Daemon::recover`: reconcile, then a GC pass) runs once at startup, before anything is served, and returns a report of what it found and did.
 
-2. List datasets under `<pool>/pgzfsd` with `zfs list -Hp -r -t filesystem -o name,mounted,mountpoint,pgzfsd:kind,pgzfsd:id,pgzfsd:template`. Rows are matched to datasets by name and `pgzfsd:id` (§4). If a managed dataset is not `mounted=yes`, try `zfs mount` once. If it still isn't mounted, mark that instance `failed`. Never write fix-ups into, or start Postgres on, a bare mountpoint directory. The systemd unit also declares `After=zfs-mount.service zfs.target` and `Requires=zfs-mount.service`.
+2. List datasets under `<pool>/pgzfsd` with `zfs list -Hp -r -t filesystem -o name,mounted,mountpoint,pgzfsd:kind,pgzfsd:id,pgzfsd:template`. Rows are matched to datasets by name and `pgzfsd:id` (§4). Starting an instance whose dataset is not `mounted=yes` first tries `zfs mount` once; if it still isn't mounted, that start attempt fails (and after `max_restart_attempts` such attempts the instance is `failed`). Never write fix-ups into, or start Postgres on, a bare mountpoint directory. The systemd unit also declares `After=zfs-mount.service zfs.target` and `Requires=zfs-mount.service`.
 3. Templates still `importing`: stop the import's server and leftover tools, destroy the dataset and mark them `failed` (interrupted). `failed` templates whose dataset is still there (its cleanup failed): destroy it. Templates in `gc`: the GC pass that follows finishes the destroy and deletes the row.
 4. Instances, each under its lock:
    - `provisioning`: destroy the dataset and delete the row, since the client never got a response.
@@ -153,7 +153,7 @@ Reconciliation (`Daemon::recover`: reconcile, then a GC pass) runs once at start
    - `destroying`: finish the destroy.
    - `ready` or `stopped` with no dataset of its own: mark `lost`. Only those states: a `failed` instance (say, after a failed refresh) legitimately has no dataset.
    - `failed` and `lost` are left alone.
-5. Running postmasters: `running_pid` (§1). Live ones are adopted, untouched. Instances whose desired state is `running` but which are not running are started; this covers host reboots. If the start fails the instance becomes `failed`.
+5. Running postmasters: `running_pid` (§1). Live ones are adopted, untouched. Instances whose desired state is `running` but which are not running (host reboots) are **handed to the supervisor**, which starts them on its first pass without a backoff and, if that fails, retries with backoff up to `max_restart_attempts` like any other restart. Reconciliation itself starts nothing, so the API comes up without waiting for every instance to start, and one failed start (a port briefly taken, a slow recovery) is retried instead of being final.
 6. Tagged datasets with no DB row are orphans; datasets without tags (or with tags that don't fit their place) are *unmanaged*. Both are reported. With `orphan_policy = destroy`, orphans are destroyed (servers and tools in them stopped first), instances before templates, since an orphan instance may be a clone of an orphan template. Unmanaged datasets are never destroyed. And if state has **no rows at all**, nothing is destroyed whatever the policy: an empty state database more likely means a wrong `state_dir` than a pool full of orphans.
 
 ### Supervisor
@@ -283,7 +283,7 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
   4. Refresh with `origin` and check that the data is reset; import a v2 template, refresh with `latest`, and check that it shows v2.
   5. Check that GC destroys v1 only after its last reference is gone, and not while ZFS still shows a clone of it.
   6. Kill the daemon in the middle of a provision, a refresh, a destroy, a GC and an import (with a leftover tool), restart it, and check that reconciliation rolls each forward or back. Crashes are simulated by aborting the operation at a pause injected into the ZFS wrapper and reopening the daemon from disk, with servers left running as `KillMode=process` leaves them.
-  7. After a restart: running servers are adopted (same postmaster, same client connection), stopped ones started, missing datasets reported `lost`, unmountable ones `failed`; orphans reported, and destroyed only under `orphan_policy = destroy` with a non-empty state.
+  7. After a restart: running servers are adopted (same postmaster, same client connection), stopped ones handed to the supervisor (started on its first pass; unmountable ones end `failed`), missing datasets reported `lost`; orphans reported, and destroyed only under `orphan_policy = destroy` with a non-empty state.
   8. Kill a postmaster: the supervisor waits out the backoff, restarts it, resets the count once stable, and after `max_restart_attempts` failed starts marks it `failed` with the reason.
 - **Real-ZFS integration** (on a Linux host or VM with OpenZFS, as root). Create a file-backed pool:
 

@@ -39,6 +39,8 @@ pub struct Health {
     /// The supervisor's last restart attempt; after a daemon restart, when the instance was
     /// first seen up with attempts on record. Starts the stability clock.
     last_restart: Option<Instant>,
+    /// Handed over by reconciliation: start without waiting out a backoff first.
+    start_now: bool,
 }
 
 /// What one supervisor pass did, by instance name.
@@ -123,7 +125,7 @@ impl<Z: Zfs> Daemon<Z> {
         let dead_since = *health.dead_since.get_or_insert(now);
         let attempt = inst.restart_attempts + 1;
         let wait = restart_backoff(attempt, Duration::from_millis(self.cfg.restart_backoff_base_ms));
-        if now < health.last_restart.unwrap_or(dead_since) + wait {
+        if !health.start_now && now < health.last_restart.unwrap_or(dead_since) + wait {
             report.waiting.push(name.clone());
             self.set_health(name, Some(health));
             return Ok(());
@@ -131,6 +133,7 @@ impl<Z: Zfs> Daemon<Z> {
 
         let attempts = self.state.bump_restart_attempts(name)?;
         health.last_restart = Some(now);
+        health.start_now = false;
         self.set_health(name, Some(health));
         tracing::warn!(instance = %name, attempt = attempts, "server is not running; restarting");
         match self.start_instance(inst).await {
@@ -160,6 +163,11 @@ impl<Z: Zfs> Daemon<Z> {
         }
         self.set_health(&inst.name, None);
         Ok(())
+    }
+
+    /// Have the next pass start `name` (dead at daemon startup) without a backoff first.
+    pub(crate) fn hand_over(&self, name: &str) {
+        self.set_health(name, Some(Health { start_now: true, ..Health::default() }));
     }
 
     fn get_health(&self, name: &str) -> Health {
