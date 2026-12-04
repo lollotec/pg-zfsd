@@ -40,13 +40,14 @@ pub enum RefreshMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
+#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
 pub enum ImportSource {
     /// A `pg_dump -Fc`/`-Fd` dump on the daemon host, under the configured `import_dir`.
     Path { path: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportRequest {
     pub source: ImportSource,
 }
@@ -95,6 +96,7 @@ pub struct Template {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateInstanceRequest {
     /// Template name; the daemon's `default_template` if omitted.
     pub template: Option<String>,
@@ -105,12 +107,15 @@ pub struct CreateInstanceRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RefreshRequest {
     pub mode: RefreshMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtendRequest {
+    /// New expiry, seconds from now; `0` clears it (no expiry).
     pub ttl_secs: u64,
 }
 
@@ -144,4 +149,24 @@ pub struct Health {
 pub struct ApiError {
     pub code: String,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A misspelt field is an error rather than silently ignored (`ttl` would otherwise
+    /// provision with the default TTL).
+    #[test]
+    fn requests_reject_unknown_fields() {
+        let ok: CreateInstanceRequest = serde_json::from_str(r#"{"ttl_secs":3600}"#).unwrap();
+        assert_eq!(ok.ttl_secs, Some(3600));
+        assert!(serde_json::from_str::<CreateInstanceRequest>(r#"{"ttl":3600}"#).is_err());
+        assert!(serde_json::from_str::<ExtendRequest>(r#"{"ttl_secs":1,"x":1}"#).is_err());
+        assert!(serde_json::from_str::<RefreshRequest>(r#"{"mode":"latest","x":1}"#).is_err());
+        let ok: ImportRequest = serde_json::from_str(r#"{"source":{"kind":"path","path":"a.dump"}}"#).unwrap();
+        assert!(matches!(ok.source, ImportSource::Path { path } if path == "a.dump"));
+        assert!(serde_json::from_str::<ImportRequest>(r#"{"source":{"kind":"path","path":"a","x":1}}"#).is_err());
+        assert!(serde_json::from_str::<ImportRequest>(r#"{"source":{"kind":"path","path":"a"},"x":1}"#).is_err());
+    }
 }

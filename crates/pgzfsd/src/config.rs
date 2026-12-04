@@ -115,6 +115,7 @@ impl Default for ZfsBackend {
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PortRange {
     pub start: u16,
     pub end: u16,
@@ -311,6 +312,35 @@ mod tests {
         assert_eq!(cfg.listen.unix_group.as_deref(), Some("pgzfsd"));
         assert_eq!(cfg.listen.tcp, None);
         assert_eq!((cfg.template_encoding.as_str(), cfg.template_locale.as_str()), ("UTF8", "C.UTF-8"));
+    }
+
+    /// Every commented setting in the example, uncommented where it stands, must land in the
+    /// right place: TOML puts keys after a `[table]` header into that table, so a top-level key
+    /// listed under one would be silently misplaced (or rejected).
+    #[test]
+    fn example_settings_take_effect_where_they_stand() {
+        let example = include_str!("../../../packaging/config.example.toml");
+        let looks_like_setting = |rest: &str| {
+            (rest.starts_with('[') && rest.ends_with(']'))
+                || rest.split_once(" = ").is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+        };
+        let uncommented: Vec<&str> = example
+            .lines()
+            .map(|l| match l.strip_prefix("# ") {
+                Some(rest) if looks_like_setting(rest) => rest,
+                _ => l,
+            })
+            .collect();
+        let text = uncommented.join("\n").replace("<64 hex characters>", &"ab".repeat(32));
+        let cfg = Config::parse(&text).unwrap();
+        assert_eq!(cfg.template_extensions, ["postgis", "pg_trgm"]);
+        assert_eq!(cfg.post_restore_sql.len(), 1);
+        assert_eq!((cfg.keep_previous, cfg.restart_stable_secs), (1, 600));
+        assert_eq!(cfg.instance_profile.get("shared_buffers").map(String::as_str), Some("256MB"));
+        assert!(cfg.listen.tcp.is_some() && cfg.auth.token_sha256.len() == 1);
+        assert_eq!(cfg.zfs, ZfsBackend::Cli {});
+        // And a key in the wrong table is an error, not ignored.
+        assert!(Config::parse(&format!("{example}\n[port_range]\nkeep_previous = 2\n")).is_err());
     }
 
     #[test]

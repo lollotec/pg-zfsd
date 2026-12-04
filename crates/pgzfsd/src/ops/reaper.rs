@@ -47,8 +47,9 @@ impl<Z: Zfs> Daemon<Z> {
         if self.state.instance(name)?.is_none() {
             return Err(Error::InstanceNotFound(name.to_owned()));
         }
-        let ttl = i64::try_from(ttl_secs).unwrap_or(i64::MAX);
-        self.state.set_expiry(name, Some(self.now().saturating_add(ttl)))?;
+        // As at create, a TTL of 0 means no expiry.
+        let expires_at = (ttl_secs > 0).then(|| self.now().saturating_add(i64::try_from(ttl_secs).unwrap_or(i64::MAX)));
+        self.state.set_expiry(name, expires_at)?;
         Ok(self.state.instance(name)?.expect("row exists under our lock"))
     }
 }

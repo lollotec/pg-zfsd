@@ -6,7 +6,7 @@ use clap::Parser;
 use tokio_util::sync::CancellationToken;
 
 use pgzfsd::config::{Config, ZfsBackend};
-use pgzfsd::daemon::Daemon;
+use pgzfsd::daemon::{Daemon, StateDirLock};
 use pgzfsd::zfs::{cli::CliZfs, fake::FakeZfs, AnyZfs};
 use pgzfsd::{api, systemd};
 
@@ -46,6 +46,8 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // First the lock: a second daemon must not touch the ZFS backend (or anything else) either.
+    let lock = StateDirLock::acquire(&cfg)?;
     let zfs = match &cfg.zfs {
         ZfsBackend::Cli {} => AnyZfs::Cli(CliZfs::default()),
         ZfsBackend::Fake { root } => {
@@ -53,10 +55,12 @@ async fn main() -> anyhow::Result<()> {
             AnyZfs::Fake(FakeZfs::open(root)?)
         }
     };
-    let daemon = Arc::new(Daemon::open(cfg.clone(), zfs).await.context("starting the daemon")?);
+    let daemon = Arc::new(Daemon::open_locked(lock, cfg.clone(), zfs).await.context("starting the daemon")?);
     daemon.recover().await.context("startup reconciliation")?;
-    let background = daemon.spawn_background();
+    // Bind before starting the background loops: a bind failure then exits without the
+    // supervisor having restarted anything.
     let listeners = api::bind(&cfg).await.context("binding the API listeners")?;
+    let background = daemon.spawn_background();
 
     let shutdown = CancellationToken::new();
     tokio::spawn(stop_on_signal(shutdown.clone()));

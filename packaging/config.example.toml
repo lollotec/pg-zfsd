@@ -1,4 +1,7 @@
 # pg-zfsd configuration (see docs/DESIGN.md §7). Install as /etc/pgzfsd/config.toml.
+#
+# TOML puts every key after a [table] header into that table, so all top-level keys, commented
+# or not, are listed before the first table below.
 
 pool_root = "tank/pgzfsd"
 pg_bin_dir = "/usr/lib/postgresql/16/bin"
@@ -12,6 +15,13 @@ instance_refquota = "20G"
 # template_encoding = "UTF8"
 # template_locale = "C.UTF-8"
 
+# Extensions a dump may use; created as superuser before pg_restore runs. A dump needing any
+# other extension fails to import.
+# template_extensions = ["postgis", "pg_trgm"]
+
+# SQL files run as superuser in the app database after the restore (e.g. anonymisation).
+# post_restore_sql = ["/etc/pgzfsd/anonymise.sql"]
+
 # Lifecycle (defaults shown).
 # keep_previous = 1                 # previous templates kept per name, beyond those in use
 # orphan_policy = "warn"            # or "destroy": tagged datasets with no row in state
@@ -21,16 +31,11 @@ instance_refquota = "20G"
 # restart_backoff_base_ms = 1000    # doubles per attempt, capped at 60 s
 # restart_stable_secs = 600         # uptime after which the restart count resets
 
+# ---- tables -----------------------------------------------------------------------------------
+
 [port_range]
 start = 6000
 end = 6999
-
-# Extensions a dump may use; created as superuser before pg_restore runs. A dump needing any
-# other extension fails to import.
-# template_extensions = ["postgis", "pg_trgm"]
-
-# SQL files run as superuser in the app database after the restore (e.g. anonymisation).
-# post_restore_sql = ["/etc/pgzfsd/anonymise.sql"]
 
 # Per-instance postgres -c settings. Uncomment to override the ephemeral defaults
 # (fsync/synchronous_commit/full_page_writes off: fast, NOT crash-safe).
@@ -55,4 +60,3 @@ unix_group = "pgzfsd"
 # development and tests only.
 # [zfs]
 # backend = "cli"
-

@@ -162,8 +162,11 @@ async fn reaper_and_extend() {
     assert!(connect(&a.database_url).await.is_err());
     assert_eq!(env.datasets("instances").await.len(), 2);
 
-    // Extending an instance without a TTL gives it one.
+    // Extending an instance without a TTL gives it one; a TTL of 0 clears it again.
     assert!(d.extend("c", 10).await.unwrap().expires_at.is_some());
+    assert_eq!(d.extend("c", 0).await.unwrap().expires_at, None);
+    assert!(d.reap_expired_at(t0 + 500).await.unwrap().is_empty()); // b expires at t0 + 1000
+    d.extend("c", 10).await.unwrap();
 
     // An instance busy with another operation is skipped, not waited for.
     Faults::set(&env.faults.pause_after_clone, true);

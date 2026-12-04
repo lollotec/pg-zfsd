@@ -16,7 +16,7 @@ use crate::client::{Client, Endpoint};
 #[command(name = "pgzfs", version, about = "Client for the pg-zfsd daemon")]
 pub struct Cli {
     /// Daemon API socket.
-    #[arg(long, global = true, env = "PGZFSD_SOCKET", default_value = "/run/pgzfsd/api.sock")]
+    #[arg(long, global = true, env = "PGZFS_SOCKET", default_value = "/run/pgzfsd/api.sock")]
     pub socket: PathBuf,
     /// Use the daemon's TCP listener instead (`http://host:port`); the bearer token is read from
     /// $PGZFS_TOKEN, never from the command line, where `ps` would show it.
@@ -69,7 +69,7 @@ pub enum Command {
         #[arg(long)]
         print_url: bool,
     },
-    /// Set an instance to expire TTL from now.
+    /// Set an instance to expire TTL from now (0 = never).
     Extend {
         name: String,
         #[arg(value_parser = parse_ttl)]
@@ -210,7 +210,10 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> anyhow::Result<()> {
             if json {
                 return print_json(out, &inst);
             }
-            writeln!(out, "{} expires {}", inst.name, expiry(inst.expires_at))?;
+            match inst.expires_at {
+                None => writeln!(out, "{} never expires", inst.name)?,
+                at => writeln!(out, "{} expires {}", inst.name, expiry(at))?,
+            }
         }
         Command::Rm { names } => {
             for name in names {

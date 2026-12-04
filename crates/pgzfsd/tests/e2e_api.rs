@@ -137,6 +137,7 @@ async fn lifecycle_through_the_cli() {
     let extended = cli(sock, &["extend", "a", "2h"]).await.unwrap();
     assert!(extended.contains("a expires in 1h59m") || extended.contains("a expires in 2h0m"), "{extended}");
     assert!(cli_err(sock, &["extend", "zz", "2h"]).await.contains("instance_not_found"));
+    assert_eq!(cli(sock, &["extend", "a", "0"]).await.unwrap(), "a never expires\n");
     assert_eq!(cli(sock, &["rm", "a"]).await.unwrap(), "destroyed a\n");
     assert!(cli_err(sock, &["ls", "a"]).await.contains("instance_not_found"));
     assert_eq!(cli(sock, &["ls"]).await.unwrap(), "NAME  STATUS  TEMPLATE  PORT  EXPIRES\n");
@@ -160,8 +161,11 @@ async fn http_errors_auth_and_socket_permissions() {
 
     let bad_json = raw(sock, &post("/v1/instances", "{nope")).await;
     assert!(bad_json.starts_with("HTTP/1.1 400") && bad_json.contains("\"bad_request\""), "{bad_json}");
-    let unknown_field = raw(sock, &post("/v1/instances/a/refresh", r#"{"mode":"sideways"}"#)).await;
-    assert!(unknown_field.starts_with("HTTP/1.1 400"), "{unknown_field}");
+    let bad_mode = raw(sock, &post("/v1/instances/a/refresh", r#"{"mode":"sideways"}"#)).await;
+    assert!(bad_mode.starts_with("HTTP/1.1 400"), "{bad_mode}");
+    // A misspelt field is rejected, not ignored (which would provision with the default TTL).
+    let misspelt = raw(sock, &post("/v1/instances", r#"{"name":"typo","ttl":3600}"#)).await;
+    assert!(misspelt.starts_with("HTTP/1.1 400") && misspelt.contains("unknown field"), "{misspelt}");
     let missing = raw(sock, "GET /v2/nothing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
     assert!(missing.starts_with("HTTP/1.1 404") && missing.contains("\"not_found\""), "{missing}");
     let bad_name = raw(sock, "GET /v1/instances/Bad HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;

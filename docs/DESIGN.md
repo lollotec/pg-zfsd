@@ -138,7 +138,7 @@ Because `origin` refresh needs it, an instance's origin template is kept for the
 Each candidate goes through: the clones cross-check; then the intent (status `gc`), recorded in a write transaction that re-checks the template is not a head and referenced by no instance, so a refresh can't start using it in between; then `zfs destroy -r`; then the row is deleted. One GC pass runs at a time. A template left in `gc` by a crash is finished by the next pass. GC runs after every destroy, refresh and successful import, and at startup; its failures are logged, never returned to the operation that triggered it.
 
 ### TTL reaper
-A background task (every `reap_interval_secs`) destroys instances past `expires_at`. `POST /extend` sets the expiry to *now + ttl*, also on an instance that had none. The reaper re-checks the expiry under the instance lock, which `extend` also takes, so an instance extended after the reaper listed it survives. An instance busy with another operation is skipped until the next pass.
+A background task (every `reap_interval_secs`) destroys instances past `expires_at`. `POST /extend` sets the expiry to *now + ttl*, also on an instance that had none; a ttl of 0 clears it, as at create. The reaper re-checks the expiry under the instance lock, which `extend` also takes, so an instance extended after the reaper listed it survives. An instance busy with another operation is skipped until the next pass.
 
 ## 5. Startup reconciliation
 
@@ -175,7 +175,7 @@ GET    /v1/templates[/{name}]                                    → templates: 
 POST   /v1/instances   {template?, name?, ttl_secs?}             → 201 instance
 GET    /v1/instances[/{name}]                                    → instance(s)
 POST   /v1/instances/{name}/refresh  {mode:"latest"|"origin"}    → 200 instance
-POST   /v1/instances/{name}/extend   {ttl_secs}                  → 200 instance (expires now + ttl)
+POST   /v1/instances/{name}/extend   {ttl_secs}                  → 200 instance (expires now + ttl; 0 = never)
 DELETE /v1/instances/{name}                                      → 204
 GET    /healthz                                                  → {status, version} (never needs a token)
 ```
@@ -184,7 +184,7 @@ An instance is `{name, status, template_name, template_id, origin_template_id, p
 
 | Status | `code` |
 |---|---|
-| 400 | `bad_request` (malformed JSON, bad path parameter), `invalid_name`, `import_path_outside_root` |
+| 400 | `bad_request` (malformed JSON, unknown field, bad path parameter), `invalid_name`, `import_path_outside_root` |
 | 401 | `unauthorized` (TCP without a valid token) |
 | 404 | `instance_not_found`, `no_template`, `job_not_found`, `not_found` (no such endpoint) |
 | 409 | `instance_exists`, `invalid_state`, `pg_major_mismatch` |
@@ -195,7 +195,7 @@ An instance is `{name, status, template_name, template_id, origin_template_id, p
 
 **Operations outlive requests.** Operations are not cancel-safe, so a handler never runs one inline: each runs in its own task and the handler awaits it. A client that disconnects mid-request (a CI job cancelled during `pgzfs create`) does not abort the provision; it completes, and the instance is listed (and expires by TTL if it had one). Imports are accepted with 202 and run in the background.
 
-**Startup and shutdown.** The daemon takes an exclusive lock on `state_dir` before anything else: a second daemon on the same state would reconcile the first one's in-flight work as if it had crashed, so it exits with an error instead. It then reconciles, starts the reaper and supervisor, binds the listeners, and only then signals readiness (`sd_notify READY=1`; the unit is `Type=notify`). On SIGTERM it stops accepting connections, waits for in-flight requests and the operations they started, lets the background loops finish their current pass, removes its socket and exits. Postgres servers keep running (`KillMode=process`) and are adopted at the next start. Imports still running are cut off; the next start marks them failed and cleans up. If stopping takes longer than `TimeoutStopSec`, the SIGKILL is safe for the same reason.
+**Startup and shutdown.** The daemon takes an exclusive lock on `state_dir` before anything else: a second daemon on the same state would reconcile the first one's in-flight work as if it had crashed, so it exits with an error instead. It then reconciles, binds the listeners, starts the reaper and supervisor, and only then signals readiness (`sd_notify READY=1`; the unit is `Type=notify`). On SIGTERM it stops accepting connections, waits for in-flight requests and the operations they started, lets the background loops finish their current pass, removes its socket and exits. Postgres servers keep running (`KillMode=process`) and are adopted at the next start. Imports still running are cut off; the next start marks them failed and cleans up. If stopping takes longer than `TimeoutStopSec`, the SIGKILL is safe for the same reason.
 
 **The socket** is created under a temporary name, given its group and mode, and renamed into place, so it is never reachable with looser permissions, and a stale socket from a previous run is replaced atomically. Without `listen.unix_group` it is mode 0600 (root only). An unknown group is a startup error.
 
@@ -205,9 +205,11 @@ An instance is `{name, status, template_name, template_id, origin_template_id, p
 
 **Transport security.** Responses contain DB passwords. The TCP listener is therefore off by default, requires at least one bearer token when enabled, and is documented for loopback (the example config uses `127.0.0.1`) or trusted networks only, or behind a TLS-terminating proxy. Native TLS (via `rustls`) is a later option. Tokens are configured as SHA-256 digests (`pgzfsd --hash-token` prints one), so the config file holds no usable secret; a presented token is hashed and compared against every digest in constant time. Request logs carry method, path, status and duration only, never headers or bodies.
 
-**CLI.** `pgzfs` mirrors these endpoints: `import [--wait]`, `job`, `templates`, `create`, `ls`, `refresh`, `extend`, `rm`, `health`, with `--json` for raw responses. For example, `pgzfs create --template myapp --ttl 4h --print-url` prints only the URL, convenient for `export DATABASE_URL=$(…)` in CI and Rails. It talks to the socket (`--socket`, `$PGZFSD_SOCKET`) or to the TCP listener (`--url http://host:port`, `$PGZFS_URL`). The token comes only from `$PGZFS_TOKEN`, since command-line arguments are visible in `ps`. The client speaks plain HTTP: across untrusted networks, tunnel to the socket (e.g. `ssh -L`). Errors exit with status 1 and print `code (status): message`.
+**CLI.** `pgzfs` mirrors these endpoints: `import [--wait]`, `job`, `templates`, `create`, `ls`, `refresh`, `extend`, `rm`, `health`, with `--json` for raw responses. For example, `pgzfs create --template myapp --ttl 4h --print-url` prints only the URL, convenient for `export DATABASE_URL=$(…)` in CI and Rails. It talks to the socket (`--socket`, `$PGZFS_SOCKET`) or to the TCP listener (`--url http://host:port`, `$PGZFS_URL`). The token comes only from `$PGZFS_TOKEN`, since command-line arguments are visible in `ps`. The client speaks plain HTTP: across untrusted networks, tunnel to the socket (e.g. `ssh -L`). Errors exit with status 1 and print `code (status): message`.
 
 ## 7. Configuration (TOML, `/etc/pgzfsd/config.toml`)
+
+Unknown keys are errors in every table except `[instance_profile]`, which is a free map of Postgres settings. `packaging/config.example.toml` lists every top-level key before the first `[table]`, since TOML would put a key uncommented further down into the table above it; a unit test uncomments every setting in place and checks each takes effect.
 
 | Key(s) | Purpose |
 |---|---|

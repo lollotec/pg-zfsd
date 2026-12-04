@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Semaphore;
@@ -36,21 +36,36 @@ pub struct Daemon<Z> {
     /// The supervisor's in-memory restart bookkeeping, by instance name.
     pub(crate) health: std::sync::Mutex<std::collections::HashMap<String, crate::supervisor::Health>>,
     clock: fn() -> i64,
-    /// Exclusive lock on `state_dir`, held for the daemon's lifetime (see [`Daemon::open`]).
-    _lock: std::fs::File,
+    /// Exclusive lock on `state_dir`, held for the daemon's lifetime.
+    _lock: StateDirLock,
 }
 
-/// One daemon per `state_dir`. A second one would reconcile the first one's in-flight work as
-/// if it had crashed: destroy clones being provisioned, kill imports, redo refreshes. The file
-/// is close-on-exec (std's default), so detached postmasters don't inherit the lock.
-fn lock_state_dir(state_dir: &Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = state_dir.join("pgzfsd.lock");
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(Error::AlreadyRunning(path)),
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+/// An exclusive lock on a `state_dir`: one daemon per state. A second one would reconcile the
+/// first one's in-flight work as if it had crashed: destroy clones being provisioned, kill
+/// imports, redo refreshes. Take it before touching anything else (the binary takes it before
+/// opening the ZFS backend). The file is close-on-exec (std's default), so detached postmasters
+/// don't inherit the lock.
+#[derive(Debug)]
+pub struct StateDirLock {
+    state_dir: PathBuf,
+    _file: std::fs::File,
+}
+
+impl StateDirLock {
+    /// Create `state_dir` (and the logs directory) if missing, then lock it.
+    pub fn acquire(cfg: &Config) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        for dir in [cfg.state_dir.clone(), cfg.logs_dir()] {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let path = cfg.state_dir.join("pgzfsd.lock");
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { state_dir: cfg.state_dir.clone(), _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(Error::AlreadyRunning(path)),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
     }
 }
 
@@ -59,13 +74,22 @@ fn system_clock() -> i64 {
 }
 
 impl<Z: Zfs> Daemon<Z> {
-    /// Open state, check the Postgres binaries, and create the base datasets if missing.
+    /// Lock `state_dir`, open state, check the Postgres binaries, and create the base datasets
+    /// if missing.
     pub async fn open(cfg: Config, zfs: Z) -> Result<Self> {
-        for dir in [cfg.state_dir.clone(), cfg.logs_dir()] {
-            std::fs::create_dir_all(&dir)?;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let lock = StateDirLock::acquire(&cfg)?;
+        Self::open_locked(lock, cfg, zfs).await
+    }
+
+    /// [`Daemon::open`] with the `state_dir` lock already held.
+    pub async fn open_locked(lock: StateDirLock, cfg: Config, zfs: Z) -> Result<Self> {
+        if lock.state_dir != cfg.state_dir {
+            return Err(Error::Config(format!(
+                "state_dir lock is for {}, not {}",
+                lock.state_dir.display(),
+                cfg.state_dir.display()
+            )));
         }
-        let lock = lock_state_dir(&cfg.state_dir)?;
         let state = State::open(&cfg.state_db())?;
         let user = OsUser::lookup(&cfg.os_user)?;
         let bins = PgBinaries::new(&cfg.pg_bin_dir, cfg.pg_major);
