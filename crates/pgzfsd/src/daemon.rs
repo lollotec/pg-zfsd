@@ -31,6 +31,10 @@ pub struct Daemon<Z> {
     /// Imports run one at a time overall (DESIGN.md §4).
     pub(crate) import_slots: Semaphore,
     pub(crate) provision_slots: Semaphore,
+    /// One GC pass at a time.
+    pub(crate) gc_lock: tokio::sync::Mutex<()>,
+    /// The supervisor's in-memory restart bookkeeping, by instance name.
+    pub(crate) health: std::sync::Mutex<std::collections::HashMap<String, crate::supervisor::Health>>,
     clock: fn() -> i64,
 }
 
@@ -54,6 +58,8 @@ impl<Z: Zfs> Daemon<Z> {
             import_locks: KeyedLocks::default(),
             import_slots: Semaphore::new(1),
             provision_slots: Semaphore::new(cfg.max_concurrent_provisions),
+            gc_lock: tokio::sync::Mutex::new(()),
+            health: Default::default(),
             clock: system_clock,
             cfg,
             zfs,

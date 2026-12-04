@@ -22,6 +22,14 @@ pub struct ProcessInfo {
     pub cwd: PathBuf,
     /// The executable, if readable (needs root for other users' processes).
     pub exe: Option<PathBuf>,
+    /// Real uid.
+    pub uid: Option<u32>,
+}
+
+/// Real uid of `pid`, from `/proc/<pid>/status`.
+pub fn process_uid(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status.lines().find_map(|l| l.strip_prefix("Uid:"))?.split_whitespace().next()?.parse().ok()
 }
 
 /// Live processes whose cwd is `dir` or inside it. Processes we may not inspect are skipped, so
@@ -41,7 +49,7 @@ pub fn processes_with_cwd_in(dir: &Path) -> Vec<ProcessInfo> {
                 return None;
             }
             let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
-            Some(ProcessInfo { pid, cwd, exe })
+            Some(ProcessInfo { pid, cwd, exe, uid: process_uid(pid) })
         })
         .collect()
 }
@@ -63,7 +71,8 @@ mod tests {
         let found = processes_with_cwd_in(dir.path());
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(found.iter().any(|p| p.pid == child.id()), "{found:?}");
+        let me = found.iter().find(|p| p.pid == child.id()).unwrap_or_else(|| panic!("{found:?}"));
+        assert_eq!(me.uid, Some(nix::unistd::getuid().as_raw()));
         assert!(processes_with_cwd_in(dir.path()).is_empty());
     }
 }

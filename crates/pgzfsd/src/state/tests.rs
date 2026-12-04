@@ -190,28 +190,55 @@ fn refresh_latest_and_origin() {
     let v1 = import(&s, "app", 1);
     s.create_instance(&new_instance("a", "app"), &limits()).unwrap();
     // Refresh is refused while provisioning.
-    assert!(matches!(s.begin_refresh("a", RefreshMode::Latest), Err(Error::InvalidState(_))));
+    assert!(matches!(s.refresh_target("a", RefreshMode::Latest), Err(Error::InvalidState(_))));
+    assert!(matches!(s.begin_refresh("a", v1), Err(Error::InvalidState(_))));
     s.set_instance_status("a", InstanceStatus::Ready, None).unwrap();
     let v2 = import(&s, "app", 2);
 
-    // Origin mode targets v1 and leaves the origin alone.
-    assert_eq!(s.begin_refresh("a", RefreshMode::Origin).unwrap().id, v1);
+    // Origin mode targets v1 and leaves the origin alone. Resolving the target records nothing.
+    let (inst, target) = s.refresh_target("a", RefreshMode::Origin).unwrap();
+    assert_eq!((inst.status, target.id), (InstanceStatus::Ready, v1));
+    assert_eq!(s.instance("a").unwrap().unwrap().status, InstanceStatus::Ready);
+    s.begin_refresh("a", v1).unwrap();
     let a = s.finish_refresh("a").unwrap();
     assert_eq!((a.template_id, a.origin_template_id, a.pending_source), (v1, v1, None));
 
     // Latest mode targets the head and moves the origin with it.
     s.set_instance_status("a", InstanceStatus::Failed, Some("boom")).unwrap();
     s.bump_restart_attempts("a").unwrap();
-    let target = s.begin_refresh("a", RefreshMode::Latest).unwrap();
+    let (_, target) = s.refresh_target("a", RefreshMode::Latest).unwrap();
     assert_eq!(target.id, v2);
-    let a = s.instance("a").unwrap().unwrap();
+    let a = s.begin_refresh("a", v2).unwrap();
     assert_eq!((a.status, a.pending_source), (InstanceStatus::Refreshing, Some(v2)));
     let a = s.finish_refresh("a").unwrap();
     assert_eq!((a.template_id, a.origin_template_id), (v2, v2));
     assert_eq!((a.status, a.restart_attempts, a.error), (InstanceStatus::Ready, 0, None));
 
     assert!(matches!(s.finish_refresh("a"), Err(Error::InvalidState(_))));
-    assert!(matches!(s.begin_refresh("zz", RefreshMode::Latest), Err(Error::InstanceNotFound(_))));
+    assert!(matches!(s.refresh_target("zz", RefreshMode::Latest), Err(Error::InstanceNotFound(_))));
+
+    // A failed refresh releases its target; only ready templates can be targeted.
+    s.begin_refresh("a", v1).unwrap();
+    s.fail_refresh("a", "boom").unwrap();
+    let a = s.instance("a").unwrap().unwrap();
+    assert_eq!((a.status, a.pending_source, a.error.as_deref()), (InstanceStatus::Failed, None, Some("boom")));
+    s.fail_template(v1, "gone", 3).unwrap();
+    assert!(matches!(s.begin_refresh("a", v1), Err(Error::InvalidState(_))));
+    assert_eq!(s.instance("a").unwrap().unwrap().status, InstanceStatus::Failed);
+}
+
+#[test]
+fn guarded_transitions() {
+    let s = State::open_in_memory().unwrap();
+    import(&s, "app", 1);
+    s.create_instance(&new_instance("a", "app"), &limits()).unwrap();
+    let lost = [InstanceStatus::Ready, InstanceStatus::Stopped];
+    assert!(!s.transition("a", &lost, InstanceStatus::Lost, None).unwrap());
+    s.set_instance_status("a", InstanceStatus::Ready, None).unwrap();
+    assert!(s.transition("a", &lost, InstanceStatus::Lost, Some("gone")).unwrap());
+    let a = s.instance("a").unwrap().unwrap();
+    assert_eq!((a.status, a.error.as_deref()), (InstanceStatus::Lost, Some("gone")));
+    assert!(matches!(s.transition("zz", &lost, InstanceStatus::Lost, None), Err(Error::InstanceNotFound(_))));
 }
 
 #[test]
@@ -233,9 +260,14 @@ fn gc_candidates_respect_heads_refs_and_pending() {
         .unwrap();
     assert_eq!(s.gc_candidates(0).unwrap(), BTreeSet::from([v3]));
 
-    // GC intent, then deletion; the template's import job goes with it.
+    // GC intent, then deletion; the template's import job goes with it. The intent re-checks
+    // eligibility: heads and referenced templates are refused.
     assert!(matches!(s.mark_template_gc(v4), Err(Error::InvalidState(_))));
+    assert!(matches!(s.mark_template_gc(v1), Err(Error::InvalidState(m)) if m.contains("in use")));
+    assert!(matches!(s.mark_template_gc(v2), Err(Error::InvalidState(m)) if m.contains("in use")));
     s.mark_template_gc(v3).unwrap();
+    // Once marked, a refresh can no longer target it.
+    assert!(matches!(s.begin_refresh("a", v3), Err(Error::InvalidState(_))));
     assert_eq!(s.template(v3).unwrap().unwrap().status, TemplateStatus::Gc);
     s.delete_template(v3).unwrap();
     let jobs: i64 = s

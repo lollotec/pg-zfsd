@@ -1,14 +1,266 @@
-//! Postmaster supervision (DESIGN.md §1, §5). Milestone M3.
+//! Postmaster supervision and the daemon's background loops (DESIGN.md §1, §5).
 //!
-//! Tracks each instance via `postmaster.pid` + a pidfd, so started and adopted postmasters are
-//! handled identically. A health loop restarts dead instances with exponential backoff, up to
-//! `max_restart_attempts`, then marks them `failed` (recoverable by refresh).
+//! Liveness is polled, not watched: an instance is up when its `postmaster.pid` names a live
+//! process whose cwd is the instance's `pgdata` ([`crate::pg::cluster::Cluster::running_pid`]).
+//! That works the same for postmasters this daemon started and ones it adopted after a restart,
+//! and needs no handle on the process. A failed connection is *not* taken as death: a server
+//! at `max_connections`, or busy, refuses connections while perfectly alive.
+//!
+//! A dead instance is restarted after a backoff (`restart_backoff_base_ms`, doubling per
+//! attempt, capped at 60 s), at most `max_restart_attempts` times; then it is marked `failed`
+//! with the tail of its log, and only a refresh or destroy changes it. An instance that stays up
+//! `restart_stable_secs` after a restart has its count reset. Attempts are persisted; the
+//! timing is in memory, so after a daemon restart the clocks start again.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-/// Backoff before restart attempt `n` (1-based): 1s, 2s, 4s, ... capped at 60s.
-pub fn restart_backoff(attempt: u32) -> Duration {
-    Duration::from_secs(1u64 << attempt.saturating_sub(1).min(6)).min(Duration::from_secs(60))
+use pgzfs_types::InstanceStatus;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::daemon::Daemon;
+use crate::ops::clone_start::OwnDataset;
+use crate::ops::reconcile::ReconcileReport;
+use crate::state::{Desired, InstanceRecord};
+use crate::zfs::Zfs;
+use crate::Result;
+
+/// Backoff before restart attempt `n` (1-based): `base`, 2×, 4×, ... capped at 64× and at 60s.
+pub fn restart_backoff(attempt: u32, base: Duration) -> Duration {
+    (base * (1u32 << attempt.saturating_sub(1).min(6))).min(Duration::from_secs(60))
+}
+
+/// In-memory restart timing for one instance.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Health {
+    /// When the server was first seen dead since it was last seen up.
+    dead_since: Option<Instant>,
+    /// The supervisor's last restart attempt; after a daemon restart, when the instance was
+    /// first seen up with attempts on record. Starts the stability clock.
+    last_restart: Option<Instant>,
+}
+
+/// What one supervisor pass did, by instance name.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HealthReport {
+    pub restarted: Vec<String>,
+    /// Dead, waiting out the backoff before the next attempt.
+    pub waiting: Vec<String>,
+    /// Out of restart attempts: now `failed`.
+    pub gave_up: Vec<String>,
+    pub lost: Vec<String>,
+    /// Up long enough after a restart that the count was reset.
+    pub stable: Vec<String>,
+    /// Another operation held the instance lock.
+    pub busy: Vec<String>,
+}
+
+impl<Z: Zfs> Daemon<Z> {
+    /// One supervisor pass over the `ready` instances that should be running. Instances whose
+    /// lock is held (a refresh, say) are skipped rather than waited for.
+    pub async fn check_health(&self) -> Result<HealthReport> {
+        let mut report = HealthReport::default();
+        let supervised = |i: &InstanceRecord| i.status == InstanceStatus::Ready && i.desired == Desired::Running;
+        for inst in self.state.instances()?.into_iter().filter(supervised) {
+            let Some(_lock) = self.instance_locks.try_lock(&inst.name) else {
+                report.busy.push(inst.name);
+                continue;
+            };
+            // Re-read under the lock: it may have changed since the listing.
+            let Some(inst) = self.state.instance(&inst.name)?.filter(supervised) else { continue };
+            if let Err(e) = self.check_one(&inst, &mut report).await {
+                tracing::warn!(instance = %inst.name, error = %e, "health check failed");
+            }
+        }
+        Ok(report)
+    }
+
+    async fn check_one(&self, inst: &InstanceRecord, report: &mut HealthReport) -> Result<()> {
+        let name = &inst.name;
+        let cluster = match self.own_dataset(inst).await? {
+            OwnDataset::Missing | OwnDataset::Foreign => {
+                let error = format!("dataset {} is missing", self.instance_dataset(name));
+                if self.state.transition(name, &[InstanceStatus::Ready], InstanceStatus::Lost, Some(&error))? {
+                    tracing::error!(instance = %name, %error, "instance lost");
+                    report.lost.push(name.clone());
+                }
+                self.set_health(name, None);
+                return Ok(());
+            }
+            OwnDataset::Present { mountpoint: Some(mp), mounted: true } => Some(self.cluster_at(&mp)),
+            OwnDataset::Present { .. } => None,
+        };
+        let alive = match &cluster {
+            Some(c) => c.running_pid()?.is_some(),
+            None => false,
+        };
+        let now = Instant::now();
+        let mut health = self.get_health(name);
+
+        if alive {
+            health.dead_since = None;
+            if inst.restart_attempts == 0 {
+                self.set_health(name, None);
+                return Ok(());
+            }
+            let since = *health.last_restart.get_or_insert(now);
+            if now.duration_since(since) >= Duration::from_secs(self.cfg.restart_stable_secs) {
+                self.state.reset_restart_attempts(name)?;
+                tracing::info!(instance = %name, "stable again; restart count reset");
+                report.stable.push(name.clone());
+                self.set_health(name, None);
+            } else {
+                self.set_health(name, Some(health));
+            }
+            return Ok(());
+        }
+
+        if inst.restart_attempts >= self.cfg.max_restart_attempts {
+            self.give_up(inst, cluster.as_ref().map(|c| c.log_tail(20)), report)?;
+            return Ok(());
+        }
+        let dead_since = *health.dead_since.get_or_insert(now);
+        let attempt = inst.restart_attempts + 1;
+        let wait = restart_backoff(attempt, Duration::from_millis(self.cfg.restart_backoff_base_ms));
+        if now < health.last_restart.unwrap_or(dead_since) + wait {
+            report.waiting.push(name.clone());
+            self.set_health(name, Some(health));
+            return Ok(());
+        }
+
+        let attempts = self.state.bump_restart_attempts(name)?;
+        health.last_restart = Some(now);
+        self.set_health(name, Some(health));
+        tracing::warn!(instance = %name, attempt = attempts, "server is not running; restarting");
+        match self.start_instance(inst).await {
+            Ok(()) => {
+                tracing::info!(instance = %name, "restarted");
+                report.restarted.push(name.clone());
+            }
+            Err(e) => {
+                tracing::warn!(instance = %name, attempt = attempts, error = %e, "restart failed");
+                if attempts >= self.cfg.max_restart_attempts {
+                    self.give_up(inst, Some(e.to_string()), report)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn give_up(&self, inst: &InstanceRecord, detail: Option<String>, report: &mut HealthReport) -> Result<()> {
+        let error = format!(
+            "server stopped; gave up after {} restart attempts: {}",
+            self.cfg.max_restart_attempts,
+            detail.unwrap_or_else(|| "dataset not mounted".into())
+        );
+        if self.state.transition(&inst.name, &[InstanceStatus::Ready], InstanceStatus::Failed, Some(&error))? {
+            tracing::error!(instance = %inst.name, %error, "instance failed");
+            report.gave_up.push(inst.name.clone());
+        }
+        self.set_health(&inst.name, None);
+        Ok(())
+    }
+
+    fn get_health(&self, name: &str) -> Health {
+        self.health.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned().unwrap_or_default()
+    }
+
+    fn set_health(&self, name: &str, health: Option<Health>) {
+        let mut map = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        match health {
+            Some(h) => map.insert(name.to_owned(), h),
+            None => map.remove(name),
+        };
+    }
+
+    /// Startup recovery: [`Daemon::reconcile`], then a GC pass. Call once, before serving.
+    pub async fn recover(&self) -> Result<ReconcileReport> {
+        let report = self.reconcile().await?;
+        self.gc_quietly().await;
+        Ok(report)
+    }
+}
+
+/// The reaper and supervisor loops. Stopping lets a pass in progress finish: operations are not
+/// cancel-safe, so they are never aborted midway.
+pub struct Background {
+    stop: watch::Sender<bool>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl Background {
+    /// Signal the loops to stop and wait for them.
+    pub async fn shutdown(mut self) {
+        let _ = self.stop.send(true);
+        for h in std::mem::take(&mut self.handles) {
+            let _ = h.await;
+        }
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+impl<Z: Zfs + 'static> Daemon<Z> {
+    /// Start the TTL reaper and the supervisor.
+    pub fn spawn_background(self: &Arc<Self>) -> Background {
+        let (stop, rx) = watch::channel(false);
+        let reaper = {
+            let d = Arc::clone(self);
+            every(Duration::from_secs(self.cfg.reap_interval_secs), rx.clone(), move || {
+                let d = Arc::clone(&d);
+                async move {
+                    if let Err(e) = d.reap_expired().await {
+                        tracing::warn!(error = %e, "reaper pass failed");
+                    }
+                }
+            })
+        };
+        let supervisor = {
+            let d = Arc::clone(self);
+            every(Duration::from_secs(self.cfg.health_interval_secs), rx, move || {
+                let d = Arc::clone(&d);
+                async move {
+                    if let Err(e) = d.check_health().await {
+                        tracing::warn!(error = %e, "supervisor pass failed");
+                    }
+                }
+            })
+        };
+        Background { stop, handles: vec![reaper, supervisor] }
+    }
+}
+
+/// Run `pass` every `period` until `stop` turns true (or its sender goes away). Only the wait
+/// between passes is interrupted.
+fn every<F, Fut>(period: Duration, mut stop: watch::Receiver<bool>, mut pass: F) -> JoinHandle<()>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(period.max(Duration::from_millis(100)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            if *stop.borrow() {
+                return;
+            }
+            pass().await;
+        }
+    })
 }
 
 #[cfg(test)]
@@ -17,8 +269,28 @@ mod tests {
 
     #[test]
     fn backoff_grows_and_caps() {
-        assert_eq!(restart_backoff(1), Duration::from_secs(1));
-        assert_eq!(restart_backoff(3), Duration::from_secs(4));
-        assert_eq!(restart_backoff(20), Duration::from_secs(60));
+        let s = Duration::from_secs(1);
+        assert_eq!(restart_backoff(1, s), Duration::from_secs(1));
+        assert_eq!(restart_backoff(3, s), Duration::from_secs(4));
+        assert_eq!(restart_backoff(20, s), Duration::from_secs(60));
+        assert_eq!(restart_backoff(3, Duration::from_millis(10)), Duration::from_millis(40));
+    }
+
+    #[tokio::test]
+    async fn loops_run_and_stop_between_passes() {
+        let (stop, rx) = watch::channel(false);
+        let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let c = Arc::clone(&count);
+        let h = every(Duration::from_millis(100), rx, move || {
+            let c = Arc::clone(&c);
+            async move {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        stop.send(true).unwrap();
+        h.await.unwrap();
+        let n = count.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((2..=4).contains(&n), "{n}");
     }
 }

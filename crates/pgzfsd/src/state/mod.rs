@@ -252,17 +252,29 @@ impl State {
         Ok(())
     }
 
-    /// Record GC's intent to destroy a template (DESIGN.md §3). Fails if it is a head.
+    /// Record GC's intent to destroy a template (DESIGN.md §3). Re-checks, in the same write
+    /// transaction, that it is ready (or already marked), not a head and referenced by no
+    /// instance: eligibility was computed earlier, and [`State::begin_refresh`] only targets
+    /// ready templates, so once this commits nothing can start using the template.
     pub fn mark_template_gc(&self, id: Uuid) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let is_head: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM template_heads WHERE template_id = ?1)",
+        let t = query_template(&tx, id)?.ok_or_else(|| Error::InvalidState(format!("template {id} not found")))?;
+        if !matches!(t.status, TemplateStatus::Ready | TemplateStatus::Gc) {
+            return Err(Error::InvalidState(format!("template {id} is {}", t.status.as_str())));
+        }
+        let (is_head, referenced): (bool, bool) = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM template_heads WHERE template_id = ?1),
+                    EXISTS (SELECT 1 FROM instances
+                            WHERE ?1 IN (template_id, origin_template_id, pending_source))",
             [id.to_string()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         if is_head {
             return Err(Error::InvalidState(format!("template {id} is a head")));
+        }
+        if referenced {
+            return Err(Error::InvalidState(format!("template {id} is in use")));
         }
         tx.execute(
             "UPDATE templates SET status = ?2 WHERE id = ?1",
@@ -381,28 +393,66 @@ impl State {
         expect_one(changed, name)
     }
 
-    /// Record the intent to refresh (DESIGN.md §4 Refresh): status `refreshing` and
-    /// `pending_source` set to the target template, which is returned. Re-entrant, so
-    /// reconciliation can redo an interrupted refresh.
-    pub fn begin_refresh(&self, name: &str, mode: RefreshMode) -> Result<TemplateRecord> {
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inst = query_instance(&tx, name)?.ok_or_else(|| Error::InstanceNotFound(name.to_owned()))?;
-        if matches!(inst.status, InstanceStatus::Provisioning | InstanceStatus::Destroying) {
-            return Err(Error::InvalidState(format!("instance {name} is {}", inst.status.as_str())));
-        }
+    /// The instance and the template a refresh in `mode` would move it to: the head of its
+    /// template name (`latest`) or its origin. Read-only, so a refresh can be validated before
+    /// anything is recorded or destroyed.
+    pub fn refresh_target(&self, name: &str, mode: RefreshMode) -> Result<(InstanceRecord, TemplateRecord)> {
+        let conn = self.conn();
+        let inst = query_instance(&conn, name)?.ok_or_else(|| Error::InstanceNotFound(name.to_owned()))?;
+        refreshable(&inst)?;
         let target = match mode {
-            RefreshMode::Latest => head_id(&tx, &inst.template_name)?
+            RefreshMode::Latest => head_id(&conn, &inst.template_name)?
                 .ok_or_else(|| Error::NoTemplate(inst.template_name.clone()))?,
             RefreshMode::Origin => inst.origin_template_id,
         };
+        let template = query_template(&conn, target)?.expect("foreign key guarantees the template exists");
+        Ok((inst, template))
+    }
+
+    /// Record the intent to refresh (DESIGN.md §4 Refresh): status `refreshing` and
+    /// `pending_source` set to `target`, which must be ready. Re-entrant, so reconciliation can
+    /// redo an interrupted refresh.
+    pub fn begin_refresh(&self, name: &str, target: Uuid) -> Result<InstanceRecord> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inst = query_instance(&tx, name)?.ok_or_else(|| Error::InstanceNotFound(name.to_owned()))?;
+        refreshable(&inst)?;
+        let template = query_template(&tx, target)?.ok_or_else(|| Error::InvalidState(format!("template {target} not found")))?;
+        if template.status != TemplateStatus::Ready {
+            return Err(Error::InvalidState(format!("template {target} is {}", template.status.as_str())));
+        }
         tx.execute(
             "UPDATE instances SET status = ?2, pending_source = ?3 WHERE name = ?1",
             params![name, InstanceStatus::Refreshing.as_str(), target.to_string()],
         )?;
-        let template = query_template(&tx, target)?.expect("foreign key guarantees the template exists");
+        let record = query_instance(&tx, name)?.expect("just updated");
         tx.commit()?;
-        Ok(template)
+        Ok(record)
+    }
+
+    /// A refresh failed: the instance is `failed` (no dataset, or a broken one) until the next
+    /// refresh or destroy, and no longer pins the target template.
+    pub fn fail_refresh(&self, name: &str, error: &str) -> Result<()> {
+        let changed = self.conn().execute(
+            "UPDATE instances SET status = ?2, error = ?3, pending_source = NULL WHERE name = ?1",
+            params![name, InstanceStatus::Failed.as_str(), error],
+        )?;
+        expect_one(changed, name)
+    }
+
+    /// Set `to` (and `error`) only if the status is currently one of `from`. Returns whether it
+    /// changed.
+    pub fn transition(&self, name: &str, from: &[InstanceStatus], to: InstanceStatus, error: Option<&str>) -> Result<bool> {
+        let conn = self.conn();
+        let current = query_instance(&conn, name)?.ok_or_else(|| Error::InstanceNotFound(name.to_owned()))?.status;
+        if !from.contains(&current) {
+            return Ok(false);
+        }
+        conn.execute(
+            "UPDATE instances SET status = ?2, error = ?3 WHERE name = ?1",
+            params![name, to.as_str(), error],
+        )?;
+        Ok(true)
     }
 
     /// Complete a refresh: the instance now runs `pending_source`, and is `ready` with a clean
@@ -483,6 +533,13 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
+    }
+    Ok(())
+}
+
+fn refreshable(inst: &InstanceRecord) -> Result<()> {
+    if matches!(inst.status, InstanceStatus::Provisioning | InstanceStatus::Destroying) {
+        return Err(Error::InvalidState(format!("instance {} is {}", inst.name, inst.status.as_str())));
     }
     Ok(())
 }

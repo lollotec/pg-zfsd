@@ -4,151 +4,19 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
+use common::env::*;
 use common::*;
 use pgzfs_types::{CreateInstanceRequest, InstanceStatus, JobStatus, TemplateStatus};
-use pgzfsd::config::Config;
-use pgzfsd::daemon::Daemon;
-use pgzfsd::zfs::fake::FakeZfs;
 use pgzfsd::zfs::Zfs;
 use pgzfsd::Error;
-
-type D = Daemon<FlakyZfs>;
-
-/// A daemon over FakeZfs in a fresh temp root, listening on 127.0.0.1 with ports
-/// `port_start..port_start+9`. `extra` holds extra top-level keys; `tables` replaces the
-/// default `[instance_profile]`.
-struct Env {
-    root: tempfile::TempDir,
-    daemon: Arc<D>,
-    port_start: u16,
-}
-
-impl Drop for Env {
-    fn drop(&mut self) {
-        stop_all_under(self.root.path());
-    }
-}
-
-impl Env {
-    async fn new(port_start: u16, extra: &str, tables: &str) -> Env {
-        require_root();
-        let root = temp_root();
-        let imports = root.path().join("imports");
-        std::fs::create_dir(&imports).unwrap();
-        pg_user().chown(&imports).unwrap();
-        let text = format!(
-            r#"{extra}
-pool_root = "tank/p"
-state_dir = "{state}"
-pg_bin_dir = "{bin}"
-pg_major = {PG_MAJOR}
-advertise_host = "127.0.0.1"
-import_dir = "{imports}"
-default_template = "app"
-instance_listen_addresses = "127.0.0.1"
-hba_allowed_cidrs = ["127.0.0.1/32"]
-max_instances = 5
-[port_range]
-start = {port_start}
-end = {port_end}
-"#,
-            state = root.path().join("state").display(),
-            bin = pg_bin_dir().display(),
-            imports = imports.display(),
-            port_end = port_start + 9,
-        );
-        let tables = if tables.is_empty() {
-            "[instance_profile]\nshared_buffers = \"16MB\"\nmax_connections = \"20\"\nfsync = \"off\"\n"
-        } else {
-            tables
-        };
-        let text = text + tables;
-        let cfg = Config::parse(&text).unwrap();
-        let zfs = FlakyZfs::new(FakeZfs::open(root.path().join("z")).unwrap());
-        let daemon = Arc::new(Daemon::open(cfg, zfs).await.unwrap());
-        Env { root, daemon, port_start }
-    }
-
-    fn imports(&self) -> PathBuf {
-        self.root.path().join("imports")
-    }
-
-    /// Build a custom-format dump `file` in the import dir from `sql` run in a scratch cluster.
-    async fn make_dump(&self, file: &str, sql: &str) {
-        self.make_dump_as(file, sql, "c").await
-    }
-
-    /// Like [`Env::make_dump`] with a `pg_dump --format` (`c` custom, `d` directory).
-    async fn make_dump_as(&self, file: &str, sql: &str, format: &str) {
-        let src = cluster(&self.root.path().join(format!("src-{file}")));
-        prepare(&src);
-        src.initdb(&initdb_opts()).await.unwrap();
-        let _guard = StopOnDrop(src.clone());
-        src.start(&socket_only(&src, 5432), TIMEOUT).await.unwrap();
-        src.connect(5432, "postgres").await.unwrap().batch_execute("CREATE DATABASE shop").await.unwrap();
-        src.connect(5432, "shop").await.unwrap().batch_execute(sql).await.unwrap();
-        let mut cmd = src.user.command(src.bins.tool("pg_dump"), &src.layout.root);
-        cmd.arg("--host").arg(src.layout.run_dir()).args(["--port=5432", "--username=postgres"])
-            .arg(format!("--format={format}")).arg("-f").arg(self.imports().join(file)).arg("shop");
-        pgzfsd::pg::runas::run(cmd, "pg_dump", TIMEOUT).await.unwrap();
-        stop(&src).await;
-        std::fs::remove_dir_all(&src.layout.root).unwrap();
-    }
-
-    async fn import(&self, name: &str, file: &str) -> pgzfsd::Result<uuid::Uuid> {
-        let started = self.daemon.start_import(name, Path::new(file))?;
-        started.handle.await.unwrap()?;
-        Ok(started.template_id)
-    }
-
-    async fn datasets(&self, parent: &str) -> Vec<String> {
-        let parent = format!("tank/p/{parent}");
-        self.daemon.zfs.list(&parent).await.unwrap().into_iter().map(|d| d.name).filter(|n| *n != parent).collect()
-    }
-
-    /// No server process runs anywhere under the root.
-    fn assert_no_servers(&self) {
-        let procs: Vec<_> = pgzfsd::procfs::processes_with_cwd_in(self.root.path())
-            .into_iter()
-            .filter(|p| p.exe.as_ref().is_some_and(|e| e.ends_with("postgres")))
-            .collect();
-        assert!(procs.is_empty(), "servers left running: {procs:?}");
-    }
-}
-
-async fn connect(url: &str) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
-    let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
-    tokio::spawn(conn);
-    Ok(client)
-}
-
-fn req(name: Option<&str>) -> CreateInstanceRequest {
-    CreateInstanceRequest { name: name.map(str::to_owned), ..Default::default() }
-}
-
-const SHOP_V1: &str = "
-    CREATE EXTENSION pgcrypto;
-    CREATE SEQUENCE item_no;
-    CREATE TABLE items (id int PRIMARY KEY DEFAULT nextval('item_no'), name text, h bytea DEFAULT digest('x', 'sha256'));
-    INSERT INTO items (name) SELECT 'item ' || g FROM generate_series(1, 5) g;
-    CREATE VIEW item_names AS SELECT name FROM items;
-    COMMENT ON TABLE items IS 'catalogue';";
-
-const SHOP_V2: &str = "
-    CREATE TABLE items (id serial PRIMARY KEY, name text);
-    INSERT INTO items (name) SELECT 'v2 item ' || g FROM generate_series(1, 7) g;";
-
-async fn count_items(client: &tokio_postgres::Client) -> i64 {
-    client.query_one("SELECT count(*) FROM items", &[]).await.unwrap().get(0)
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn import_provision_destroy_lifecycle() {
     let env = Env::new(16100, r#"template_extensions = ["pgcrypto"]"#, "").await;
-    let d = &env.daemon;
+    let d = env.d();
     env.make_dump("v1.dump", SHOP_V1).await;
     env.make_dump("v2.dump", SHOP_V2).await;
 
@@ -224,7 +92,7 @@ async fn import_failures_leave_nothing_behind() {
     let hook = std::env::temp_dir().join(format!("pgzfsd-hook-{}.sql", std::process::id()));
     std::fs::write(&hook, "SELECT 1/0").unwrap();
     let env = Env::new(16200, &format!(r#"post_restore_sql = ["{}"]"#, hook.display()), "").await;
-    let d = &env.daemon;
+    let d = env.d();
     env.make_dump("ok.dump", SHOP_V2).await;
     env.make_dump("ext.dump", "CREATE EXTENSION pgcrypto; CREATE TABLE t (h bytea DEFAULT digest('x','sha256'));").await;
     std::fs::write(env.imports().join("garbage.dump"), b"PGDMP not really a dump").unwrap();
@@ -271,7 +139,7 @@ async fn import_failures_leave_nothing_behind() {
 #[tokio::test(flavor = "multi_thread")]
 async fn provision_failures_ports_and_concurrency() {
     let env = Env::new(16300, "", "").await;
-    let d = &env.daemon;
+    let d = env.d();
     assert!(matches!(d.provision(&req(None)).await, Err(Error::NoTemplate(_))));
     env.make_dump("v2.dump", SHOP_V2).await;
     env.import("app", "v2.dump").await.unwrap();
@@ -297,7 +165,7 @@ async fn provision_failures_ports_and_concurrency() {
     // Concurrent provisions get distinct names and ports, and all work.
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..4 {
-        let d = Arc::clone(&env.daemon);
+        let d = Arc::clone(env.d());
         set.spawn(async move { d.provision(&req(None)).await });
     }
     let mut ports = std::collections::BTreeSet::new();
@@ -322,7 +190,7 @@ async fn failed_start_leaves_nothing_behind() {
     // An instance setting Postgres rejects: import works (it has its own settings), provision
     // fails at start.
     let env = Env::new(16400, "", "[instance_profile]\nshared_buffers = \"bogus\"\n").await;
-    let d = &env.daemon;
+    let d = env.d();
     env.make_dump("v2.dump", SHOP_V2).await;
     env.import("app", "v2.dump").await.unwrap();
     let err = d.provision(&req(Some("a"))).await.unwrap_err();
@@ -340,7 +208,7 @@ async fn failed_start_leaves_nothing_behind() {
 async fn directory_dump_with_extension_in_its_own_schema() {
     let env = Env::new(16500, r#"template_extensions = ["pgcrypto"]
 import_jobs = 3"#, "").await;
-    let d = &env.daemon;
+    let d = env.d();
     env.make_dump_as(
         "shopdir",
         "CREATE SCHEMA ext;
@@ -384,7 +252,7 @@ import_jobs = 3"#, "").await;
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_cleanup_keeps_the_row_for_destroy() {
     let env = Env::new(16600, "", "[instance_profile]\nshared_buffers = \"bogus\"\n").await;
-    let d = &env.daemon;
+    let d = env.d();
     env.make_dump("v2.dump", SHOP_V2).await;
     env.import("app", "v2.dump").await.unwrap();
 
@@ -412,7 +280,7 @@ async fn failed_cleanup_keeps_the_row_for_destroy() {
 #[tokio::test(flavor = "multi_thread")]
 async fn destroy_is_idempotent_over_leftovers() {
     let env = Env::new(16700, "", "").await;
-    let d = &env.daemon;
+    let d = env.d();
     env.make_dump("v2.dump", SHOP_V2).await;
     env.import("app", "v2.dump").await.unwrap();
 

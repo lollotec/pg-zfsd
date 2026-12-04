@@ -1,11 +1,73 @@
 //! Template garbage collection (DESIGN.md §4 Template GC).
 //!
-//! Eligibility is a pure function over state so it can be tested exhaustively; the caller also
-//! cross-checks `zfs get clones <tid>@ready` is empty before destroying.
+//! Eligibility is a pure function over state ([`eligible`]) so it can be tested exhaustively.
+//! [`Daemon::gc`] then, per candidate: cross-checks that `zfs get clones <tid>@ready` is empty;
+//! records the intent (status `gc`, which re-checks eligibility in the same write transaction);
+//! destroys the dataset; deletes the row. A template left in `gc` by a crash is finished by the
+//! next pass. Runs after destroy, refresh and import, and at startup.
 
 use std::collections::{BTreeSet, HashSet};
 
+use pgzfs_types::TemplateStatus;
 use uuid::Uuid;
+
+use crate::daemon::Daemon;
+use crate::state::TemplateRecord;
+use crate::zfs::Zfs;
+use crate::{Error, Result};
+
+impl<Z: Zfs> Daemon<Z> {
+    /// One GC pass. Returns the templates destroyed. A template that can't be collected now is
+    /// skipped (and logged), not an error.
+    pub async fn gc(&self) -> Result<Vec<Uuid>> {
+        let _gc = self.gc_lock.lock().await;
+        let mut destroyed = Vec::new();
+
+        // Interrupted passes first: their intent is already recorded.
+        let marked = self.state.templates(None)?.into_iter().filter(|t| t.status == TemplateStatus::Gc);
+        let candidates = self.state.gc_candidates(self.cfg.keep_previous)?;
+        let mut todo: Vec<TemplateRecord> = marked.collect();
+        for id in candidates {
+            if let Some(t) = self.state.template(id)? {
+                todo.push(t);
+            }
+        }
+
+        for t in todo {
+            match self.zfs.clones_of(&t.snapshot).await {
+                Ok(clones) if !clones.is_empty() => {
+                    tracing::warn!(template = %t.id, ?clones, "template unreferenced in state but still has clones; keeping it");
+                    continue;
+                }
+                Ok(_) | Err(Error::DatasetNotFound(_)) => {}
+                Err(e) => {
+                    tracing::warn!(template = %t.id, error = %e, "could not list the template's clones; keeping it");
+                    continue;
+                }
+            }
+            if let Err(e) = self.state.mark_template_gc(t.id) {
+                tracing::debug!(template = %t.id, error = %e, "no longer collectable");
+                continue;
+            }
+            if let Err(e) = self.zfs.destroy_recursive(&t.dataset).await {
+                tracing::warn!(template = %t.id, error = %e, "destroying template dataset failed; will retry");
+                continue;
+            }
+            self.state.delete_template(t.id)?;
+            tracing::info!(template = %t.id, name = %t.name, "template collected");
+            destroyed.push(t.id);
+        }
+        Ok(destroyed)
+    }
+
+    /// [`Daemon::gc`] after an operation that may have released a template: failures are
+    /// logged, never returned, since the operation itself succeeded.
+    pub(crate) async fn gc_quietly(&self) {
+        if let Err(e) = self.gc().await {
+            tracing::warn!(error = %e, "template GC failed");
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TemplateRow {

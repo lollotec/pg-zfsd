@@ -218,6 +218,40 @@ impl Cluster {
             .collect()
     }
 
+    /// SIGKILL every process of the OS user whose cwd is inside this cluster's root (the
+    /// dataset), and wait for them to go. For tools like `initdb` or `pg_restore` orphaned by a
+    /// daemon restart: they work in the dataset root, outside `pgdata`, and would make a
+    /// following destroy fail as busy. Only the OS user's processes are touched, never, say, an
+    /// administrator's shell.
+    pub async fn kill_tools(&self) -> Result<()> {
+        let tools = || -> Vec<u32> {
+            procfs::processes_with_cwd_in(&self.layout.root)
+                .into_iter()
+                .filter(|p| p.uid == Some(self.user.uid))
+                .map(|p| p.pid)
+                .collect()
+        };
+        let found = tools();
+        if found.is_empty() {
+            return Ok(());
+        }
+        tracing::warn!(pids = ?found, root = %self.layout.root.display(), "killing leftover processes");
+        for pid in &found {
+            kill(*pid)?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = tools();
+            if left.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(Error::Postgres(format!("processes {left:?} survived SIGKILL")));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Wait up to `grace` for server processes to exit on their own, then SIGKILL the rest and
     /// wait for them to go.
     async fn kill_stragglers(&self, grace: Duration) -> Result<()> {

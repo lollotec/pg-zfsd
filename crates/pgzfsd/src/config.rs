@@ -72,6 +72,18 @@ pub struct Config {
     pub pg_stop_timeout_secs: u64,
     #[serde(default = "defaults::max_restart_attempts")]
     pub max_restart_attempts: u32,
+    /// First restart backoff; doubles per attempt (capped at 60 s).
+    #[serde(default = "defaults::restart_backoff_base_ms")]
+    pub restart_backoff_base_ms: u64,
+    /// An instance up this long after a restart has its restart count reset.
+    #[serde(default = "defaults::restart_stable_secs")]
+    pub restart_stable_secs: u64,
+    /// How often the supervisor checks instances.
+    #[serde(default = "defaults::health_interval_secs")]
+    pub health_interval_secs: u64,
+    /// How often expired instances are destroyed.
+    #[serde(default = "defaults::reap_interval_secs")]
+    pub reap_interval_secs: u64,
     #[serde(default = "defaults::keep_previous")]
     pub keep_previous: usize,
     #[serde(default)]
@@ -233,6 +245,10 @@ mod defaults {
             .collect()
     }
     pub fn max_restart_attempts() -> u32 { 5 }
+    pub fn restart_backoff_base_ms() -> u64 { 1000 }
+    pub fn restart_stable_secs() -> u64 { 600 }
+    pub fn health_interval_secs() -> u64 { 10 }
+    pub fn reap_interval_secs() -> u64 { 60 }
     pub fn keep_previous() -> usize { 1 }
     pub fn unix_socket() -> PathBuf { "/run/pgzfsd/api.sock".into() }
 

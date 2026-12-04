@@ -12,6 +12,15 @@ instance_refquota = "20G"
 # template_encoding = "UTF8"
 # template_locale = "C.UTF-8"
 
+# Lifecycle (defaults shown).
+# keep_previous = 1                 # previous templates kept per name, beyond those in use
+# orphan_policy = "warn"            # or "destroy": tagged datasets with no row in state
+# reap_interval_secs = 60
+# health_interval_secs = 10
+# max_restart_attempts = 5          # then the instance is failed until refreshed
+# restart_backoff_base_ms = 1000    # doubles per attempt, capped at 60 s
+# restart_stable_secs = 600         # uptime after which the restart count resets
+
 [port_range]
 start = 6000
 end = 6999

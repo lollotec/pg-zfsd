@@ -124,6 +124,8 @@ impl<Z: Zfs + 'static> Daemon<Z> {
             Ok(()) => {
                 job.log.line("import succeeded; template published");
                 tracing::info!(template = %job.name, id = %job.template_id, "template published");
+                // The previous head may now be collectable.
+                self.gc_quietly().await;
             }
             Err(e) => {
                 job.log.line(&format!("import failed: {e}"));
@@ -293,7 +295,7 @@ impl<Z: Zfs + 'static> Daemon<Z> {
                 job.log.line(&format!("pg_ctl: {pg_ctl}"));
             }
         }
-        match self.zfs.destroy_recursive(&job.dataset).await {
+        match self.destroy_template_dataset(&job.dataset, job.template_id).await {
             Ok(()) => job.log.line("dataset destroyed"),
             Err(e) => job.log.line(&format!("destroying {} failed: {e}", job.dataset)),
         }

@@ -28,4 +28,5 @@ uuid.workspace = true
 # Added as milestones land (see docs/DESIGN.md §8): axum/hyper (M4).
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true
