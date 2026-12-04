@@ -1,0 +1,9 @@
+[package]
+name = "pgzfs-types"
+description = "Request/response types shared by pg-zfsd and the pgzfs CLI"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+uuid.workspace = true

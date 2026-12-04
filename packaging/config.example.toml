@@ -1,0 +1,31 @@
+# pg-zfsd configuration (see docs/DESIGN.md §7). Install as /etc/pgzfsd/config.toml.
+
+pool_root = "tank/pgzfsd"
+pg_bin_dir = "/usr/lib/postgresql/16/bin"
+pg_major = 16
+advertise_host = "localhost"
+import_dir = "/var/lib/pgzfsd/imports"
+default_template = "myapp"
+default_ttl_secs = 86400            # 24h; 0 = no expiry
+instance_refquota = "20G"
+
+[port_range]
+start = 6000
+end = 6999
+
+# Extensions created as superuser in each template before pg_restore runs.
+# template_extensions = ["postgis", "pg_trgm"]
+
+# Per-instance postgres -c settings. Uncomment to override the ephemeral defaults
+# (fsync/synchronous_commit/full_page_writes off: fast, NOT crash-safe).
+# [instance_profile]
+# shared_buffers = "256MB"
+# max_connections = "100"
+# fsync = "on"
+
+# Optional TCP listener. Responses include DB passwords: loopback/trusted networks only,
+# or put a TLS-terminating proxy in front.
+# [listen]
+# tcp = "127.0.0.1:7432"
+# [auth]
+# token_sha256 = ["<hex sha256 of a bearer token>"]

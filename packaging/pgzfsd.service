@@ -1,0 +1,23 @@
+[Unit]
+Description=pg-zfsd: PostgreSQL instances from ZFS clones
+Documentation=https://github.com/lollotec/pg-zfsd/blob/main/docs/DESIGN.md
+# Datasets must be mounted before reconciliation, or the daemon would see bare mountpoints.
+Requires=zfs-mount.service
+After=zfs-mount.service zfs.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/pgzfsd --config /etc/pgzfsd/config.toml
+# Runs as root for ZFS operations; postgres processes are spawned as the postgres user.
+User=root
+RuntimeDirectory=pgzfsd
+StateDirectory=pgzfsd
+StateDirectoryMode=0700
+# Postmasters are detached (pg_ctl start) and adopted on restart: don't kill them with the daemon.
+KillMode=process
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

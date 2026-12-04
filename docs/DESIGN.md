@@ -1,0 +1,252 @@
+# pg-zfsd — design
+
+## Context
+
+pg-zfsd is a single-host Rust daemon that:
+- **imports** template databases from logical dumps,
+- **provisions** isolated, ad-hoc PostgreSQL instances from the *latest* template within seconds, using ZFS copy-on-write clones,
+- **refreshes** instances, either re-cloning from the latest template or resetting to the instance's own origin, chosen per call,
+- **destroys** instances.
+
+Typical consumers are Rails apps and CI jobs that want a fresh `DATABASE_URL`.
+
+**Core decisions**
+- Import is a logical dump restored with `pg_restore`.
+- Each instance runs its own postmaster.
+- Refresh mode is chosen per call: `latest` or `origin`.
+- The interface is a JSON HTTP API, on a Unix socket plus an optional TCP listener with bearer-token auth, and a thin CLI.
+
+**Defaults**
+- One supported PG major version per deployment (configurable). Templates record their major version, and the daemon refuses to start an instance on mismatched binaries.
+- TTLs are optional, with a configurable default.
+- Multiple named templates (for example `myapp`, `billing`) are supported, each with its own "latest" pointer. Provisioning uses the default template name if none is given.
+
+---
+
+## 1. Process and privilege model
+
+- `pg-zfsd` runs as **root** under systemd. ZFS create, clone, destroy and mount on Linux need `CAP_SYS_ADMIN`. `zfs allow` delegation does not cover mounting on Linux; verify this on the target OpenZFS version and document the result.
+- Every Postgres process (`initdb`, `pg_ctl`, `postgres`, `pg_restore`) is spawned as the unprivileged `postgres` OS user. This uses `std::os::unix::process::CommandExt::uid/gid`, because Postgres refuses to run as root.
+- Postmasters are started via `pg_ctl start -w`, so they detach from the daemon. The daemon tracks them through `postmaster.pid` plus a pidfd. This gives one uniform code path for instances it started and instances it *adopts* after a daemon restart.
+- The systemd unit uses `KillMode=process`, so restarting or upgrading the daemon does not bounce every database.
+
+## 2. ZFS dataset layout
+
+```
+<pool>/pgzfsd                         compression=lz4 atime=off (recordsize configurable; set on the parent so children inherit)
+<pool>/pgzfsd/templates/<template_id>   readonly=on once ready
+    └─ @ready                         the snapshot every clone is taken from
+<pool>/pgzfsd/instances/<instance>    zfs clone of templates/<tid>@ready; refquota=<per-instance quota>
+<pool>/pgzfsd/staging                 uploaded dump files (later milestone)
+```
+
+Inside each dataset's mountpoint:
+- `pgdata/` holds the data directory (mode 0700, owned by `postgres`). It contains **both data and WAL** (no separate `pg_wal`), so a single snapshot is atomic.
+- `run/` is the Unix socket directory, private to the instance.
+- `conf/pg_hba.conf` and `conf/pg_ident.conf` are managed by the daemon and live outside `pgdata`. They are passed with `-c hba_file=… -c ident_file=…`, for import as well as instances.
+  - The hba file contains `local all postgres peer map=pgzfsd`, `host <db> <app> <cidrs> scram-sha-256`, and nothing else.
+  - The ident map is `pgzfsd root postgres` plus `pgzfsd postgres postgres`. This lets the root daemon connect as the `postgres` superuser over the private socket using `tokio-postgres`.
+- `log/` holds `postgres.log`.
+
+Everything an instance owns lives in its dataset, so `zfs destroy -r` removes all of it.
+
+ZFS user properties tag every managed dataset: `pgzfsd:kind=template|instance`, `pgzfsd:id=<uuid>`, `pgzfsd:template=<name>`. Startup reconciliation uses these tags to find orphans.
+
+## 3. State and source of truth
+
+- **SQLite** (`/var/lib/pgzfsd/state.db`, mode 0600, WAL mode) is the authoritative store for metadata and secrets. Instance passwords are kept there, never in ZFS properties, because `zfs get` is world-readable.
+- Tables:
+  - `templates(id, name, status{importing,ready,failed,gc}, pg_major, dataset, snapshot, created_at, error)`
+  - `template_heads(name PK, template_id)` is the "latest" pointer.
+  - `instances(id, name UNIQUE, template_id, origin_template_id, status{provisioning,ready,refreshing,stopped,destroying,failed,lost}, desired{running,stopped}, port UNIQUE, password, pending_source, expires_at, created_at)`
+  - `import_jobs(id, template_id, source, status, log_path, started_at, finished_at)`
+- Every multi-step operation writes its intent (`status` plus `pending_source`) **before** touching ZFS or processes, so reconciliation can roll it forward or back after a crash.
+
+## 4. Operations
+
+All operations are idempotent and run under a per-instance async mutex (or per template name, for imports). A global semaphore caps concurrent provisions, and imports run one at a time by default.
+
+### Import (async job)
+1. Insert the `templates` row with status `importing`, then `zfs create templates/<tid>` with tags, then chown.
+2. Run `initdb -D pgdata -U postgres --auth-local=peer --auth-host=scram-sha-256` with the configured encoding and locale.
+3. Start Postgres with `listen_addresses=''` (socket only), using import-tuned `-c` flags: `fsync=off`, `wal_level=minimal`, `max_wal_senders=0`, `autovacuum=off`, a large `maintenance_work_mem`.
+4. Create the app role and database.
+5. Restore the dump.
+   - **Fail fast** if `pg_restore --list` cannot read the dump, for example because it came from a newer `pg_dump`.
+   - Pre-create the extensions in the configured `template_extensions` list, as superuser, because `--role=<app>` cannot create untrusted ones such as postgis.
+   - Run `pg_restore --no-owner --no-privileges --role=<app> -j N --exit-on-error -d <db> <dump>`.
+   - **Any restore error fails the import.** A per-template `allow_restore_errors` setting can opt out; when it is set, the full error list is stored on the job.
+   - An optional globals SQL file and post-restore SQL hooks (for example anonymisation) run here.
+6. Run `vacuumdb --analyze-only`, then `CHECKPOINT`, then `pg_ctl stop -m fast`. This is a **clean shutdown**, so clones need no crash recovery.
+7. Take `zfs snapshot templates/<tid>@ready` and set `readonly=on`.
+8. In one SQLite transaction, set status to `ready` and upsert `template_heads`. This is the atomic flip of "latest".
+9. On any failure: stop Postgres, `zfs destroy -r` the dataset, mark the row `failed`, and keep the log under `/var/lib/pgzfsd/logs/`.
+
+The source is a server-local path. It is **canonicalized** (symlinks and `..` resolved) before checking that it sits under the configured `import_dir`. It is then opened as root and passed to `pg_restore` as a file descriptor on stdin, or copied into a staging dir readable by `postgres`. Streaming HTTP upload comes in a later milestone.
+
+### Provision (synchronous, seconds)
+1. In one SQLite transaction: resolve `template_heads[name]`, allocate a port from the configured range, generate a name if none is given, generate a password, and insert an `instances` row (status `provisioning`, both `template_id` and `origin_template_id` set to the resolved template). Because the template reference is written in the same transaction that reads "latest", GC can never remove a template from under an in-flight provision.
+2. Run `zfs clone -o refquota=… -o pgzfsd:… templates/<tid>@ready instances/<name>`.
+3. **Fix-ups.** Remove any stale `postmaster.pid` and `postmaster.opts`, write `conf/pg_hba.conf`, and create `run/` and `log/`.
+4. Start Postgres with `pg_ctl start -w -o "-c port=… -c unix_socket_directories=<run> -c hba_file=<conf/pg_hba.conf> -c listen_addresses=<cfg> <instance profile settings>"`. Command-line settings override the template's `postgresql.conf`, so the template needs no per-instance config.
+5. Connect through the socket as `postgres` (peer auth) and run `ALTER ROLE <app> PASSWORD '<pw>'`.
+6. Mark the instance `ready` and return `{name, port, database_url, template, expires_at}`.
+
+### Refresh (`mode = latest | origin`)
+1. Take the instance lock. Set status `refreshing` and set `pending_source` to the `@ready` snapshot of either `template_heads[name]` or `origin_template_id`.
+2. Run `pg_ctl stop -m fast`, escalating to `-m immediate` after a timeout. Then `zfs destroy -r instances/<name>`.
+3. Re-clone from `pending_source` and run the **same fix-ups and start sequence as provision**, keeping the same port, password and name, so the `DATABASE_URL` is unchanged.
+4. Set `template_id` to the new template (and, in `latest` mode, `origin_template_id` too), clear `pending_source`, mark the instance `ready`, then trigger GC.
+
+Both refresh modes and provision share one `clone_and_start(source_snapshot)` routine.
+
+### Destroy
+Take the lock, set status `destroying`, stop Postgres (fast, then immediate, then SIGKILL), run `zfs destroy -r`, delete the row (which frees the port), then trigger GC.
+
+### Template GC
+A template is destroyed (`zfs destroy -r templates/<tid>`) when all of these hold:
+- it is not a head,
+- it is not among the `keep_previous` most recent ready templates for its name (default 1),
+- no instance row references it as `template_id`, `origin_template_id` or `pending_source` (which covers a `latest` refresh still in flight),
+- the cross-check `zfs get -Hp -o value clones templates/<tid>@ready` returns empty.
+
+Because `origin` refresh needs it, an instance's origin template is kept for the instance's whole lifetime.
+
+### TTL reaper
+A background task destroys instances past `expires_at`. `POST /extend` pushes the expiry later.
+
+## 5. Startup reconciliation
+
+1. Load the config and open SQLite.
+2. List datasets under `<pool>/pgzfsd` with `zfs list -Hp -o name,mounted,mountpoint,pgzfsd:kind,pgzfsd:id`. If a managed dataset is not `mounted=yes`, try `zfs mount` once. If it still isn't mounted, mark that instance `failed`. Never write fix-ups into, or start Postgres on, a bare mountpoint directory. The systemd unit also declares `After=zfs-mount.service zfs.target` and `Requires=zfs-mount.service`.
+3. Templates still `importing`: destroy the dataset and mark them `failed` (interrupted).
+4. Instances:
+   - `provisioning`: destroy the dataset and delete the row, since the client never got a response.
+   - `refreshing`: redo the refresh from `pending_source`.
+   - `destroying`: finish the destroy.
+   - `ready` but the dataset is missing: mark `lost`.
+5. Running postmasters: read `postmaster.pid` and check `/proc/<pid>` (its cmdline and a data dir that matches). Live ones are adopted. Instances whose desired state is `running` but which are not running are started; this covers host reboots.
+6. Tagged datasets with no DB row are orphans. They are logged by default (`orphan_policy = warn`); `pgzfs gc --orphans` removes them.
+7. A health loop then polls each instance (pidfd exit or failed connect) and restarts it with backoff, **capped at N attempts** (default 5).
+   - After that the instance moves to a terminal `failed` state, with the tail of its log recorded. An `fsync=off` instance can be unrecoverable after power loss.
+   - `refresh` (either mode) recovers a `failed` instance, because it re-clones the dataset.
+   - `failed` is added to the instance status enum.
+
+## 6. HTTP API (Unix socket, mode 0660, group `pgzfsd`; optional TCP with bearer tokens)
+
+```
+POST   /v1/templates/{name}/imports   {source:{path}}            → 202 {job_id}
+GET    /v1/imports/{job_id}                                      → status, log tail
+GET    /v1/templates[/{name}]                                    → heads + history
+POST   /v1/instances   {template?, name?, ttl?}                  → 201 {name, port, database_url, template_id, expires_at}
+GET    /v1/instances[/{name}]
+POST   /v1/instances/{name}/refresh  {mode:"latest"|"origin"}    → 200 instance
+POST   /v1/instances/{name}/extend   {ttl}
+DELETE /v1/instances/{name}                                      → 204
+GET    /healthz
+```
+
+**Input validation.**
+- Instance names and template names must match `^[a-z][a-z0-9-]{0,39}$`. That keeps dataset names valid and keeps socket paths (`<mountpoint>/run/.s.PGSQL.<port>`) under the roughly 107-byte `sun_path` limit.
+- At startup, the daemon checks that the longest possible socket path fits under the configured mountpoint and refuses to start if it doesn't.
+
+**Transport security.** Responses contain DB passwords. The TCP listener therefore defaults to `127.0.0.1` and is documented as for loopback or trusted networks only, or behind a TLS-terminating proxy. Native TLS (via `rustls`) is a later option.
+
+The CLI `pgzfs` mirrors these endpoints. For example, `pgzfs create --template myapp --ttl 4h --print-url` prints only the URL, convenient for `export DATABASE_URL=$(…)` in CI and Rails.
+
+## 7. Configuration (TOML, `/etc/pgzfsd/config.toml`)
+
+| Key(s) | Purpose |
+|---|---|
+| `pool_root` | ZFS parent dataset (`<pool>/pgzfsd`) |
+| `pg_bin_dir`, `pg_major` | Postgres binaries and the major version they serve |
+| `os_user` | OS user Postgres runs as |
+| `port_range` | Ports available to instances |
+| `advertise_host` | Host name put in `DATABASE_URL` |
+| `instance_listen_addresses`, `hba_allowed_cidrs` | Network exposure of instances |
+| `app_role`, `app_database` | Role and database created in templates |
+| `default_template` | Template used when provisioning names none |
+| `default_ttl` | TTL applied when none is given |
+| `max_instances`, `instance_refquota` | Capacity limits |
+| `instance_profile` | Map of `-c` settings. Defaults to an ephemeral profile: `shared_buffers=128MB`, `max_connections=50`, `fsync=off`, `synchronous_commit=off`, `full_page_writes=off`. Documented as unsafe for durable data. |
+| `import_dir`, `import_jobs` | Allowed import source directory; `pg_restore -j` |
+| `template_extensions`, `allow_restore_errors` | Extensions pre-created as superuser; whether restore errors are tolerated |
+| `max_restart_attempts` | Health-loop restarts before an instance is marked `failed` |
+| `keep_previous` | Previous templates kept per name |
+| `orphan_policy` | `warn` or `destroy` |
+| `listen.unix`, `listen.tcp`, `auth.tokens` | API listeners; bearer tokens stored hashed |
+
+## 8. Code layout (Cargo workspace)
+
+```
+Cargo.toml                 workspace
+crates/pgzfs-types/        serde request/response types shared by daemon and CLI
+crates/pgzfsd/             daemon (lib + bin)
+  src/main.rs              args, config, tracing, reconcile, serve
+  src/config.rs
+  src/zfs/{mod.rs,cli.rs,fake.rs}
+                           trait Zfs { create, clone, snapshot, destroy, list, get/set props, mountpoint }
+                           CliZfs runs `zfs -H -p`. FakeZfs copies directories under a temp root,
+                           which enables end-to-end tests without ZFS.
+  src/pg/{binaries.rs,cluster.rs,settings.rs}
+                           initdb, pg_ctl start/stop, readiness wait, pg_restore, run-as-user, version check
+  src/state/{mod.rs,migrations/}
+                           SQLite access and schema migrations
+  src/ops/{import.rs,provision.rs,refresh.rs,destroy.rs,gc.rs,reconcile.rs,reaper.rs,clone_start.rs}
+  src/supervisor.rs        pid/pidfd tracking, health loop, restart backoff
+  src/ports.rs, src/locks.rs
+  src/api/{mod.rs,handlers.rs,auth.rs}
+crates/pgzfs/              CLI (clap + HTTP over a Unix socket)
+packaging/pgzfsd.service   systemd unit (KillMode=process)
+docs/DESIGN.md
+```
+
+**Candidate crates.** Check current versions and maintenance status at implementation time rather than pinning them now.
+
+| Purpose | Crate |
+|---|---|
+| Async runtime | `tokio` |
+| HTTP API | `axum`, or `hyper` + `hyperlocal` on the Unix socket |
+| SQLite | `rusqlite` |
+| Postgres client | `tokio-postgres` |
+| Serialization and config | `serde`, `toml` |
+| CLI | `clap` |
+| Logging | `tracing` |
+| Signals and pidfd | `nix` |
+| Passwords and IDs | `rand`, `uuid` |
+| Error handling | `thiserror`, `anyhow` |
+
+The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI's output is stable with `-H -p`, and the trait keeps everything testable.
+
+## 9. Milestones
+
+- **M1.** Workspace, config, the `Zfs` trait with `FakeZfs`, `pg::cluster` (initdb, start, stop, run-as-user), and the SQLite state layer.
+- **M2.** Import, provision and destroy with `FakeZfs` and real PG16, plus the shared `clone_and_start` routine.
+- **M3.** Refresh in both modes, template GC, the TTL reaper, startup reconciliation and the supervisor.
+- **M4.** HTTP API, auth, the CLI and the systemd unit.
+- **M5.** `CliZfs`, a real-ZFS integration suite, and documentation.
+
+## 10. Verification
+
+- **Unit tests** (`cargo test`): port allocation; state transitions; GC eligibility rules; settings rendering; `CliZfs` command construction and output parsing (using recorded `zfs -H -p` output).
+- **End-to-end tests without ZFS** (`cargo test --features e2e`, as root). These use `FakeZfs` with the real PG16 binaries in `/usr/lib/postgresql/16/bin`. Each test is a short sequence:
+  1. Make a small `pg_dump -Fc` fixture.
+  2. Import it, provision two instances, and connect with the returned URLs.
+  3. Write different data to each and check that they are isolated.
+  4. Refresh with `origin` and check that the data is reset; import a v2 template, refresh with `latest`, and check that it shows v2.
+  5. Check that GC destroys v1 only after its last reference is gone.
+  6. Kill the daemon in the middle of a provision, restart it, and check that reconciliation cleans up.
+- **Real-ZFS integration** (on a Linux host or VM with OpenZFS, as root). Create a file-backed pool:
+
+  ```bash
+  truncate -s 2G /tmp/pgzfs.img && zpool create pgzfstest /tmp/pgzfs.img
+  ```
+
+  Then run the same e2e suite with `PGZFSD_ZFS=cli PGZFSD_POOL_ROOT=pgzfstest/pgzfsd`. Also confirm that clones are near-instant and nearly zero-size (`zfs list -o used,refer`).
+- **Manual smoke test** via the CLI against a running daemon. Assuming the default unit setup, enable the service with:
+
+  ```bash
+  systemctl enable --now pgzfsd
+  ```
+
+  Then import, create, refresh and destroy with `pgzfs` commands, and connect with `psql "$(pgzfs create --print-url)"`.
