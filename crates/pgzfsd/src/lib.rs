@@ -13,6 +13,7 @@ pub mod ports;
 pub mod procfs;
 pub mod state;
 pub mod supervisor;
+pub mod systemd;
 pub mod zfs;
 
 pub use error::{Error, Result};

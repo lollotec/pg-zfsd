@@ -50,8 +50,19 @@ pub struct FakeZfs {
 impl FakeZfs {
     /// Open (or initialise) a fake pool rooted at `root`, discarding leftovers of interrupted
     /// operations.
+    ///
+    /// Refuses a non-empty `root` without `meta.json`: opening deletes directories the metadata
+    /// doesn't know, which must never happen to a real directory named by mistake.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
+        if let Ok(mut entries) = std::fs::read_dir(&root) {
+            if entries.next().is_some() && !root.join("meta.json").exists() {
+                return Err(Error::Zfs(format!(
+                    "refusing to use {} as a fake pool: it is not empty and has no meta.json",
+                    root.display()
+                )));
+            }
+        }
         for dir in ["", "data", "snaps"] {
             let path = root.join(dir);
             std::fs::create_dir_all(&path)?;
@@ -444,6 +455,17 @@ mod tests {
         assert_eq!(names, ["tank/pgzfsd/instances", "tank/pgzfsd/instances/a"]);
         assert_eq!(ds[1].user_props, p(&[(props::ID, "x")]));
         assert!(zfs.list("tank/missing").await.is_err());
+    }
+
+    #[test]
+    fn refuses_a_foreign_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("precious"), "keep").unwrap();
+        let err = FakeZfs::open(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("refusing"), "{err}");
+        assert!(dir.path().join("precious").exists());
+        // Empty or missing roots are fine.
+        FakeZfs::open(dir.path().join("new")).unwrap();
     }
 
     #[tokio::test]

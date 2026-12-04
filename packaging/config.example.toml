@@ -39,9 +39,20 @@ end = 6999
 # max_connections = "100"
 # fsync = "on"
 
-# Optional TCP listener. Responses include DB passwords: loopback/trusted networks only,
-# or put a TLS-terminating proxy in front.
-# [listen]
+# API listeners. The Unix socket is mode 0660 with group unix_group (members may use the API;
+# without a group, only root may). The optional TCP listener requires a bearer token. Responses
+# include DB passwords: TCP for loopback/trusted networks only, or behind a TLS-terminating proxy.
+[listen]
+unix = "/run/pgzfsd/api.sock"
+unix_group = "pgzfsd"
 # tcp = "127.0.0.1:7432"
+
+# SHA-256 digests of accepted bearer tokens, from: echo -n "$TOKEN" | pgzfsd --hash-token
 # [auth]
-# token_sha256 = ["<hex sha256 of a bearer token>"]
+# token_sha256 = ["<64 hex characters>"]
+
+# ZFS backend. "fake" (directories standing in for datasets, no copy-on-write) is for
+# development and tests only.
+# [zfs]
+# backend = "cli"
+

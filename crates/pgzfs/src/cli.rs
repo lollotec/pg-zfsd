@@ -1,0 +1,398 @@
+//! The `pgzfs` command line: argument parsing and output. A library, so tests can drive the
+//! real commands against a real daemon.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context};
+use clap::{Parser, Subcommand, ValueEnum};
+use pgzfs_types::{CreateInstanceRequest, ImportJob, Instance, JobStatus, RefreshMode, Template};
+use uuid::Uuid;
+
+use crate::client::{Client, Endpoint};
+
+#[derive(Debug, Parser)]
+#[command(name = "pgzfs", version, about = "Client for the pg-zfsd daemon")]
+pub struct Cli {
+    /// Daemon API socket.
+    #[arg(long, global = true, env = "PGZFSD_SOCKET", default_value = "/run/pgzfsd/api.sock")]
+    pub socket: PathBuf,
+    /// Use the daemon's TCP listener instead (`http://host:port`); the bearer token is read from
+    /// $PGZFS_TOKEN, never from the command line, where `ps` would show it.
+    #[arg(long, global = true, env = "PGZFS_URL")]
+    pub url: Option<String>,
+    /// Print raw JSON responses.
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Import a pg_dump (custom or directory format, on the daemon host, under its import_dir)
+    /// as the new latest template.
+    Import {
+        template: String,
+        /// Path relative to (or inside) the daemon's import_dir.
+        path: String,
+        /// Wait for the import to finish, and fail if it does.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Show an import job and the tail of its log.
+    Job { job_id: Uuid },
+    /// List templates, or all versions of one.
+    Templates { name: Option<String> },
+    /// Provision an instance from the latest template.
+    Create {
+        #[arg(long)]
+        template: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        /// e.g. 90s, 30m, 4h, 2d; 0 for no expiry. Default: the daemon's default_ttl_secs.
+        #[arg(long, value_parser = parse_ttl)]
+        ttl: Option<u64>,
+        /// Print only the DATABASE_URL, for `export DATABASE_URL=$(pgzfs create --print-url)`.
+        #[arg(long)]
+        print_url: bool,
+    },
+    /// List instances, or show one in detail.
+    Ls { name: Option<String> },
+    /// Re-clone an instance, keeping its name, port and credentials (so its URL).
+    Refresh {
+        name: String,
+        /// latest: the newest template of its name; origin: back to the one it came from.
+        #[arg(long, value_enum, default_value_t = Mode::Latest)]
+        mode: Mode,
+        #[arg(long)]
+        print_url: bool,
+    },
+    /// Set an instance to expire TTL from now.
+    Extend {
+        name: String,
+        #[arg(value_parser = parse_ttl)]
+        ttl: u64,
+    },
+    /// Destroy instances.
+    Rm {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Check that the daemon is up.
+    Health,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Mode {
+    Latest,
+    Origin,
+}
+
+impl From<Mode> for RefreshMode {
+    fn from(m: Mode) -> Self {
+        match m {
+            Mode::Latest => RefreshMode::Latest,
+            Mode::Origin => RefreshMode::Origin,
+        }
+    }
+}
+
+/// `90`, `90s`, `30m`, `4h`, `2d` → seconds.
+pub fn parse_ttl(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let (digits, unit) = match s.find(|c: char| !c.is_ascii_digit()) {
+        Some(i) => s.split_at(i),
+        None => (s, "s"),
+    };
+    let n: u64 = digits.parse().map_err(|_| format!("invalid TTL {s:?}: expected e.g. 90s, 30m, 4h, 2d"))?;
+    let mult = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => return Err(format!("invalid TTL unit in {s:?}: use s, m, h or d")),
+    };
+    n.checked_mul(mult).ok_or_else(|| format!("TTL {s:?} is too large"))
+}
+
+impl Cli {
+    fn client(&self) -> anyhow::Result<Client> {
+        let endpoint = match &self.url {
+            Some(url) => Endpoint::from_url(url, std::env::var("PGZFS_TOKEN").ok().filter(|t| !t.is_empty()))?,
+            None => Endpoint::Unix(self.socket.clone()),
+        };
+        Ok(Client::new(endpoint))
+    }
+}
+
+/// Run a parsed command, writing its output to `out`.
+pub async fn run(cli: Cli, out: &mut dyn Write) -> anyhow::Result<()> {
+    let client = cli.client()?;
+    let json = cli.json;
+    let print_json = |out: &mut dyn Write, v: &dyn erased::Json| -> anyhow::Result<()> {
+        writeln!(out, "{}", v.to_json())?;
+        Ok(())
+    };
+    match cli.command {
+        Command::Health => {
+            let h = client.health().await?;
+            if json {
+                return print_json(out, &h);
+            }
+            writeln!(out, "{} (pg-zfsd {})", h.status, h.version)?;
+        }
+        Command::Import { template, path, wait } => {
+            let accepted = client.import(&template, &path).await?;
+            if !wait {
+                if json {
+                    return print_json(out, &accepted);
+                }
+                writeln!(out, "import job {} started (template {})", accepted.job_id, accepted.template_id)?;
+                writeln!(out, "follow it with: pgzfs job {}", accepted.job_id)?;
+                return Ok(());
+            }
+            let job = loop {
+                let job = client.import_job(accepted.job_id).await?;
+                if job.status != JobStatus::Running {
+                    break job;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            };
+            if json {
+                print_json(out, &job)?;
+            } else {
+                write_job(out, &job)?;
+            }
+            if job.status == JobStatus::Failed {
+                bail!("import failed: {}", job.error.unwrap_or_default());
+            }
+        }
+        Command::Job { job_id } => {
+            let job = client.import_job(job_id).await?;
+            if json {
+                return print_json(out, &job);
+            }
+            write_job(out, &job)?;
+        }
+        Command::Templates { name } => {
+            let list = client.templates(name.as_deref()).await?;
+            if json {
+                return print_json(out, &list);
+            }
+            write_templates(out, &list)?;
+        }
+        Command::Create { template, name, ttl, print_url } => {
+            let inst = client.create(&CreateInstanceRequest { template, name, ttl_secs: ttl }).await?;
+            write_instance_result(out, &inst, json, print_url)?;
+        }
+        Command::Ls { name: Some(name) } => {
+            let inst = client.instance(&name).await?;
+            if json {
+                return print_json(out, &inst);
+            }
+            write_instance(out, &inst)?;
+        }
+        Command::Ls { name: None } => {
+            let list = client.instances().await?;
+            if json {
+                return print_json(out, &list);
+            }
+            write_instances(out, &list)?;
+        }
+        Command::Refresh { name, mode, print_url } => {
+            let inst = client.refresh(&name, mode.into()).await?;
+            write_instance_result(out, &inst, json, print_url)?;
+        }
+        Command::Extend { name, ttl } => {
+            let inst = client.extend(&name, ttl).await?;
+            if json {
+                return print_json(out, &inst);
+            }
+            writeln!(out, "{} expires {}", inst.name, expiry(inst.expires_at))?;
+        }
+        Command::Rm { names } => {
+            for name in names {
+                client.destroy(&name).await.with_context(|| format!("destroying {name}"))?;
+                if !json {
+                    writeln!(out, "destroyed {name}")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lets `run` print any response type as JSON through one closure.
+mod erased {
+    pub trait Json {
+        fn to_json(&self) -> String;
+    }
+    impl<T: serde::Serialize> Json for T {
+        fn to_json(&self) -> String {
+            serde_json::to_string_pretty(self).expect("API types serialize")
+        }
+    }
+}
+
+fn write_instance_result(out: &mut dyn Write, inst: &Instance, json: bool, print_url: bool) -> anyhow::Result<()> {
+    if print_url {
+        writeln!(out, "{}", inst.database_url)?;
+    } else if json {
+        writeln!(out, "{}", serde_json::to_string_pretty(inst)?)?;
+    } else {
+        write_instance(out, inst)?;
+    }
+    Ok(())
+}
+
+fn write_instance(out: &mut dyn Write, i: &Instance) -> anyhow::Result<()> {
+    let rows = [
+        ("name", i.name.clone()),
+        ("status", snake(&i.status)),
+        ("template", format!("{} ({})", i.template_name, i.template_id)),
+        ("origin", i.origin_template_id.to_string()),
+        ("port", i.port.to_string()),
+        ("url", i.database_url.clone()),
+        ("expires", expiry(i.expires_at)),
+        ("created", ago(i.created_at)),
+        ("restarts", i.restart_attempts.to_string()),
+    ];
+    for (k, v) in rows {
+        writeln!(out, "{k:<9} {v}")?;
+    }
+    if let Some(e) = &i.error {
+        writeln!(out, "{:<9} {e}", "error")?;
+    }
+    Ok(())
+}
+
+fn write_instances(out: &mut dyn Write, list: &[Instance]) -> anyhow::Result<()> {
+    let rows: Vec<[String; 5]> = list
+        .iter()
+        .map(|i| [i.name.clone(), snake(&i.status), i.template_name.clone(), i.port.to_string(), expiry(i.expires_at)])
+        .collect();
+    table(out, ["NAME", "STATUS", "TEMPLATE", "PORT", "EXPIRES"], &rows)
+}
+
+fn write_templates(out: &mut dyn Write, list: &[Template]) -> anyhow::Result<()> {
+    let rows: Vec<[String; 6]> = list
+        .iter()
+        .map(|t| {
+            [
+                t.name.clone(),
+                t.id.to_string(),
+                snake(&t.status),
+                if t.is_head { "yes".into() } else { String::new() },
+                t.instance_refs.to_string(),
+                ago(t.created_at),
+            ]
+        })
+        .collect();
+    table(out, ["NAME", "ID", "STATUS", "LATEST", "INSTANCES", "CREATED"], &rows)
+}
+
+fn write_job(out: &mut dyn Write, job: &ImportJob) -> anyhow::Result<()> {
+    writeln!(out, "job       {}", job.job_id)?;
+    writeln!(out, "template  {} ({})", job.template_name, job.template_id)?;
+    writeln!(out, "source    {}", job.source)?;
+    writeln!(out, "status    {}", snake(&job.status))?;
+    if let Some(e) = &job.error {
+        writeln!(out, "error     {e}")?;
+    }
+    if !job.log_tail.is_empty() {
+        writeln!(out, "log:")?;
+        for line in &job.log_tail {
+            writeln!(out, "  {line}")?;
+        }
+    }
+    Ok(())
+}
+
+fn table<const N: usize>(out: &mut dyn Write, header: [&str; N], rows: &[[String; N]]) -> anyhow::Result<()> {
+    let mut widths = header.map(str::len);
+    for row in rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.len());
+        }
+    }
+    let line = |cells: Vec<&str>| {
+        let mut s = cells.iter().zip(widths).map(|(c, w)| format!("{c:<w$}")).collect::<Vec<_>>().join("  ");
+        s.truncate(s.trim_end().len());
+        s
+    };
+    writeln!(out, "{}", line(header.to_vec()))?;
+    for row in rows {
+        writeln!(out, "{}", line(row.iter().map(String::as_str).collect()))?;
+    }
+    Ok(())
+}
+
+/// An enum's wire name (`ready`, `failed`, ...).
+fn snake<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn expiry(at: Option<i64>) -> String {
+    match at {
+        None => "never".into(),
+        Some(at) if at <= now() => "expired".into(),
+        Some(at) => format!("in {}", span(at - now())),
+    }
+}
+
+fn ago(at: i64) -> String {
+    format!("{} ago", span((now() - at).max(0)))
+}
+
+/// `3d4h`, `2h5m`, `4m10s`, `9s`.
+fn span(secs: i64) -> String {
+    let (d, h, m, s) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60, secs % 60);
+    match (d, h, m) {
+        (0, 0, 0) => format!("{s}s"),
+        (0, 0, _) => format!("{m}m{s}s"),
+        (0, _, _) => format!("{h}h{m}m"),
+        _ => format!("{d}d{h}h"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ttls() {
+        assert_eq!(parse_ttl("0"), Ok(0));
+        assert_eq!(parse_ttl("90"), Ok(90));
+        assert_eq!(parse_ttl("90s"), Ok(90));
+        assert_eq!(parse_ttl("30m"), Ok(1800));
+        assert_eq!(parse_ttl("4h"), Ok(14400));
+        assert_eq!(parse_ttl("2d"), Ok(172800));
+        for bad in ["", "h", "4x", "-1", "1.5h", "4hh", "99999999999999999999d"] {
+            assert!(parse_ttl(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn spans_and_tables() {
+        assert_eq!(span(9), "9s");
+        assert_eq!(span(250), "4m10s");
+        assert_eq!(span(7500), "2h5m");
+        assert_eq!(span(3 * 86400 + 4 * 3600 + 5), "3d4h");
+        let mut out = Vec::new();
+        table(&mut out, ["A", "BB"], &[["xyz".into(), String::new()]]).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "A    BB\nxyz\n");
+    }
+
+    #[test]
+    fn token_is_not_an_argument() {
+        assert!(Cli::try_parse_from(["pgzfs", "--token", "x", "ls"]).is_err());
+        let cli = Cli::try_parse_from(["pgzfs", "--url", "http://127.0.0.1:1", "create", "--ttl", "4h"]).unwrap();
+        assert!(matches!(cli.command, Command::Create { ttl: Some(14400), .. }));
+    }
+}

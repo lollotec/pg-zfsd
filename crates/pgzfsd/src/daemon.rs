@@ -36,6 +36,22 @@ pub struct Daemon<Z> {
     /// The supervisor's in-memory restart bookkeeping, by instance name.
     pub(crate) health: std::sync::Mutex<std::collections::HashMap<String, crate::supervisor::Health>>,
     clock: fn() -> i64,
+    /// Exclusive lock on `state_dir`, held for the daemon's lifetime (see [`Daemon::open`]).
+    _lock: std::fs::File,
+}
+
+/// One daemon per `state_dir`. A second one would reconcile the first one's in-flight work as
+/// if it had crashed: destroy clones being provisioned, kill imports, redo refreshes. The file
+/// is close-on-exec (std's default), so detached postmasters don't inherit the lock.
+fn lock_state_dir(state_dir: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = state_dir.join("pgzfsd.lock");
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::AlreadyRunning(path)),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 fn system_clock() -> i64 {
@@ -49,6 +65,7 @@ impl<Z: Zfs> Daemon<Z> {
             std::fs::create_dir_all(&dir)?;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         }
+        let lock = lock_state_dir(&cfg.state_dir)?;
         let state = State::open(&cfg.state_db())?;
         let user = OsUser::lookup(&cfg.os_user)?;
         let bins = PgBinaries::new(&cfg.pg_bin_dir, cfg.pg_major);
@@ -61,6 +78,7 @@ impl<Z: Zfs> Daemon<Z> {
             gc_lock: tokio::sync::Mutex::new(()),
             health: Default::default(),
             clock: system_clock,
+            _lock: lock,
             cfg,
             zfs,
             state,

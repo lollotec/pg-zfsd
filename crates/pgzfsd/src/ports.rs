@@ -54,6 +54,10 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         assert!(!tcp_port_free(port));
         drop(l);
-        assert!(tcp_port_free(port));
+        // Another test may briefly take the released ephemeral port: allow a few tries.
+        assert!((0..50).any(|_| tcp_port_free(port) || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            false
+        }));
     }
 }

@@ -166,27 +166,46 @@ Reconciliation (`Daemon::recover`: reconcile, then a GC pass) runs once at start
 
 Background loops (reaper and supervisor) stop between passes, never in the middle of one: operations are not cancel-safe (an aborted operation is what reconciliation exists for), so shutdown lets the current pass finish.
 
-## 6. HTTP API (Unix socket, mode 0660, group `pgzfsd`; optional TCP with bearer tokens)
+## 6. HTTP API (Unix socket, mode 0660, group `listen.unix_group`; optional TCP with bearer tokens)
 
 ```
-POST   /v1/templates/{name}/imports   {source:{kind:"path",path}} → 202 {job_id}
-GET    /v1/imports/{job_id}                                      → status, log tail
-GET    /v1/templates[/{name}]                                    → heads + history
-POST   /v1/instances   {template?, name?, ttl_secs?}             → 201 {name, port, database_url, template_id, expires_at}
-GET    /v1/instances[/{name}]
+POST   /v1/templates/{name}/imports   {source:{kind:"path",path}} → 202 {job_id, template_id}
+GET    /v1/imports/{job_id}                                      → job: status, error, source, log tail
+GET    /v1/templates[/{name}]                                    → templates: status, is_head, instance_refs, error
+POST   /v1/instances   {template?, name?, ttl_secs?}             → 201 instance
+GET    /v1/instances[/{name}]                                    → instance(s)
 POST   /v1/instances/{name}/refresh  {mode:"latest"|"origin"}    → 200 instance
-POST   /v1/instances/{name}/extend   {ttl_secs}
+POST   /v1/instances/{name}/extend   {ttl_secs}                  → 200 instance (expires now + ttl)
 DELETE /v1/instances/{name}                                      → 204
-GET    /healthz
+GET    /healthz                                                  → {status, version} (never needs a token)
 ```
+
+An instance is `{name, status, template_name, template_id, origin_template_id, port, database_url, expires_at, created_at, restart_attempts, error}`. Errors are `{code, message}` with a stable `code`:
+
+| Status | `code` |
+|---|---|
+| 400 | `bad_request` (malformed JSON, bad path parameter), `invalid_name`, `import_path_outside_root` |
+| 401 | `unauthorized` (TCP without a valid token) |
+| 404 | `instance_not_found`, `no_template`, `job_not_found`, `not_found` (no such endpoint) |
+| 409 | `instance_exists`, `invalid_state`, `pg_major_mismatch` |
+| 413 | `payload_too_large` (bodies are capped at 64 KiB) |
+| 422 | `dump_rejected` (missing or unreadable dump, extension not allowed, ...) |
+| 503 | `ports_exhausted`, `instance_limit` |
+| 500 | `internal` |
+
+**Operations outlive requests.** Operations are not cancel-safe, so a handler never runs one inline: each runs in its own task and the handler awaits it. A client that disconnects mid-request (a CI job cancelled during `pgzfs create`) does not abort the provision; it completes, and the instance is listed (and expires by TTL if it had one). Imports are accepted with 202 and run in the background.
+
+**Startup and shutdown.** The daemon takes an exclusive lock on `state_dir` before anything else: a second daemon on the same state would reconcile the first one's in-flight work as if it had crashed, so it exits with an error instead. It then reconciles, starts the reaper and supervisor, binds the listeners, and only then signals readiness (`sd_notify READY=1`; the unit is `Type=notify`). On SIGTERM it stops accepting connections, waits for in-flight requests and the operations they started, lets the background loops finish their current pass, removes its socket and exits. Postgres servers keep running (`KillMode=process`) and are adopted at the next start. Imports still running are cut off; the next start marks them failed and cleans up. If stopping takes longer than `TimeoutStopSec`, the SIGKILL is safe for the same reason.
+
+**The socket** is created under a temporary name, given its group and mode, and renamed into place, so it is never reachable with looser permissions, and a stale socket from a previous run is replaced atomically. Without `listen.unix_group` it is mode 0600 (root only). An unknown group is a startup error.
 
 **Input validation.**
 - Instance names and template names must match `^[a-z][a-z0-9-]{0,39}$`. That keeps dataset names valid and keeps socket paths (`<mountpoint>/run/.s.PGSQL.<port>`) under the roughly 107-byte `sun_path` limit.
 - At startup, the daemon checks that the longest possible socket path fits under the configured mountpoint and refuses to start if it doesn't.
 
-**Transport security.** Responses contain DB passwords. The TCP listener is therefore off by default, requires at least one bearer token when enabled, and is documented for loopback (the example config uses `127.0.0.1`) or trusted networks only, or behind a TLS-terminating proxy. Native TLS (via `rustls`) is a later option.
+**Transport security.** Responses contain DB passwords. The TCP listener is therefore off by default, requires at least one bearer token when enabled, and is documented for loopback (the example config uses `127.0.0.1`) or trusted networks only, or behind a TLS-terminating proxy. Native TLS (via `rustls`) is a later option. Tokens are configured as SHA-256 digests (`pgzfsd --hash-token` prints one), so the config file holds no usable secret; a presented token is hashed and compared against every digest in constant time. Request logs carry method, path, status and duration only, never headers or bodies.
 
-The CLI `pgzfs` mirrors these endpoints. For example, `pgzfs create --template myapp --ttl 4h --print-url` prints only the URL, convenient for `export DATABASE_URL=$(…)` in CI and Rails.
+**CLI.** `pgzfs` mirrors these endpoints: `import [--wait]`, `job`, `templates`, `create`, `ls`, `refresh`, `extend`, `rm`, `health`, with `--json` for raw responses. For example, `pgzfs create --template myapp --ttl 4h --print-url` prints only the URL, convenient for `export DATABASE_URL=$(…)` in CI and Rails. It talks to the socket (`--socket`, `$PGZFSD_SOCKET`) or to the TCP listener (`--url http://host:port`, `$PGZFS_URL`). The token comes only from `$PGZFS_TOKEN`, since command-line arguments are visible in `ps`. The client speaks plain HTTP: across untrusted networks, tunnel to the socket (e.g. `ssh -L`). Errors exit with status 1 and print `code (status): message`.
 
 ## 7. Configuration (TOML, `/etc/pgzfsd/config.toml`)
 
@@ -213,7 +232,9 @@ The CLI `pgzfs` mirrors these endpoints. For example, `pgzfs create --template m
 | `health_interval_secs`, `reap_interval_secs` | How often the supervisor (default 10 s) and the TTL reaper (default 60 s) run |
 | `keep_previous` | Previous templates kept per name |
 | `orphan_policy` | `warn` or `destroy` |
-| `listen.unix`, `listen.tcp`, `auth.token_sha256` | API listeners; bearer tokens stored as SHA-256 digests |
+| `listen.unix`, `listen.unix_group`, `listen.tcp` | API socket path, the group allowed to use it (mode 0660; root only without one), optional TCP listener |
+| `auth.token_sha256` | Bearer tokens for TCP, as SHA-256 hex digests (validated at load); `echo -n "$TOKEN" \| pgzfsd --hash-token` prints one |
+| `[zfs] backend` | `cli` (default), or `fake` with `root = "<dir>"`: directories instead of datasets, for development and tests only. A non-empty `root` without the fake pool's `meta.json` is refused, since opening a fake pool deletes directories it doesn't know |
 
 ## 8. Code layout (Cargo workspace)
 
@@ -221,7 +242,8 @@ The CLI `pgzfs` mirrors these endpoints. For example, `pgzfs create --template m
 Cargo.toml                 workspace
 crates/pgzfs-types/        serde request/response types shared by daemon and CLI
 crates/pgzfsd/             daemon (lib + bin)
-  src/main.rs              args, config, tracing, reconcile, serve
+  src/main.rs              args, config, tracing; open (state-dir lock), recover, background loops,
+                           bind, READY=1, serve until SIGTERM/SIGINT
   src/config.rs
   src/daemon.rs            Daemon context: config, backends, state, locks; operations are its methods
   src/zfs/{mod.rs,cli.rs,fake.rs}
@@ -243,17 +265,22 @@ crates/pgzfsd/             daemon (lib + bin)
   src/supervisor.rs        liveness polling, health loop, restart backoff, background loops
   src/ports.rs, src/locks.rs, src/names.rs, src/procfs.rs
   src/api/{mod.rs,handlers.rs,auth.rs}
-crates/pgzfs/              CLI (clap + HTTP over a Unix socket)
-packaging/pgzfsd.service   systemd unit (KillMode=process)
+                           axum routers (Unix: no auth; TCP: bearer auth), error mapping, socket
+                           creation, graceful serve; handlers run operations in tracked tasks
+  src/systemd.rs           sd_notify
+crates/pgzfs/              client library (hyper HTTP/1 over the Unix socket or TCP) and the CLI
+                           (`cli::run`, a library function so tests drive the real commands)
+packaging/pgzfsd.service   systemd unit (Type=notify, KillMode=process)
+packaging/pgzfsd.sysusers  the socket group
 docs/DESIGN.md
 ```
 
-**Crates.** In use: `tokio`, `rusqlite` (with bundled SQLite), `tokio-postgres`, `postgres-protocol` (SCRAM verifiers), `nix`, `rand`, `serde`, `toml`, `clap`, `tracing`, `uuid`, `thiserror` and `anyhow`, with `tempfile` for tests. The rest are candidates; check current versions and maintenance status when each milestone adds them.
+**Crates.** In use: `tokio`, `tokio-util` (task tracking, cancellation), `axum` (API server), `hyper`, `hyper-util` and `http-body-util` (CLI client), `sha2` (token digests), `rusqlite` (with bundled SQLite), `tokio-postgres`, `postgres-protocol` (SCRAM verifiers), `nix`, `rand`, `serde`, `toml`, `clap`, `tracing`, `uuid`, `thiserror` and `anyhow`, with `tempfile` for tests. The rest are candidates; check current versions and maintenance status when each milestone adds them.
 
 | Purpose | Crate |
 |---|---|
 | Async runtime | `tokio` |
-| HTTP API | `axum`, or `hyper` + `hyperlocal` on the Unix socket |
+| HTTP API | `axum` (server), `hyper` + `hyper-util` (client) |
 | SQLite | `rusqlite` |
 | Postgres client | `tokio-postgres` |
 | Serialization and config | `serde`, `toml` |
@@ -270,7 +297,7 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
 - **M1 (done).** Workspace, config, the `Zfs` trait with `FakeZfs` (including the "dataset is busy" check), `pg::cluster` (initdb, start, stop with escalation and straggler sweep, liveness, superuser connect, dump check and restore, run-as-user), and the SQLite state layer (foreign keys enforced, migrations via `user_version`, and the import, provision, refresh and GC transactions).
 - **M2 (done).** Import, provision and destroy with `FakeZfs` and real PG16, plus the shared `clone_and_start` routine. The `Daemon` context (`src/daemon.rs`) holds config, backends, state and locks; operations are methods on it.
 - **M3 (done).** Refresh in both modes (validated before anything is destroyed), template GC with the clones cross-check, the TTL reaper and `extend`, startup reconciliation (including orphans, leftover import tools and unmounted datasets), and the supervisor with backoff, cap and stability reset; `Daemon::recover` and `Daemon::spawn_background` for the binary to call (M4).
-- **M4.** HTTP API, auth, the CLI and the systemd unit.
+- **M4 (done).** HTTP API (operations in tracked tasks, stable error codes, body limit), bearer-token auth on TCP, the socket's group and mode, the `pgzfs` client library and CLI, the daemon binary (state-dir lock, recover, readiness notification, graceful shutdown), the `fake` ZFS backend for running the binaries without ZFS, and the systemd unit (`Type=notify`, stop timeout) with a sysusers snippet.
 - **M5.** `CliZfs`, a real-ZFS integration suite, and documentation.
 
 ## 10. Verification
@@ -285,6 +312,8 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
   6. Kill the daemon in the middle of a provision, a refresh, a destroy, a GC and an import (with a leftover tool), restart it, and check that reconciliation rolls each forward or back. Crashes are simulated by aborting the operation at a pause injected into the ZFS wrapper and reopening the daemon from disk, with servers left running as `KillMode=process` leaves them.
   7. After a restart: running servers are adopted (same postmaster, same client connection), stopped ones handed to the supervisor (started on its first pass; unmountable ones end `failed`), missing datasets reported `lost`; orphans reported, and destroyed only under `orphan_policy = destroy` with a non-empty state.
   8. Kill a postmaster: the supervisor waits out the backoff, restarts it, resets the count once stable, and after `max_restart_attempts` failed starts marks it `failed` with the reason.
+  9. The API through the real CLI code: the whole lifecycle, every error code path, TCP token checks, socket permissions, and a client that disconnects mid-provision (the provision still completes; with operations run inline the test fails).
+  10. The `pgzfsd` binary with the fake backend: `READY=1` once serving, a second daemon on the same `state_dir` refused, SIGTERM exits cleanly and leaves databases running, and a restart adopts them.
 - **Real-ZFS integration** (on a Linux host or VM with OpenZFS, as root). Create a file-backed pool:
 
   ```bash

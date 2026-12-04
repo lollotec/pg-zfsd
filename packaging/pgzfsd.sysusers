@@ -1,0 +1,3 @@
+# systemd-sysusers(8) snippet: install as /usr/lib/sysusers.d/pgzfsd.conf.
+# Members of this group may use the API socket (set listen.unix_group = "pgzfsd").
+g pgzfsd -

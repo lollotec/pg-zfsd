@@ -34,6 +34,8 @@ pub enum Error {
     Postgres(String),
     #[error("config: {0}")]
     Config(String),
+    #[error("another pgzfsd holds {0} (one daemon per state_dir)")]
+    AlreadyRunning(PathBuf),
     #[error("state database: {0}")]
     State(String),
     #[error("not implemented yet: {0} (see docs/DESIGN.md §9)")]

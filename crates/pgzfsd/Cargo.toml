@@ -10,6 +10,9 @@ e2e = []
 
 [dependencies]
 pgzfs-types.workspace = true
+axum.workspace = true
+sha2.workspace = true
+tokio-util.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 nix.workspace = true
@@ -25,8 +28,8 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-# Added as milestones land (see docs/DESIGN.md §8): axum/hyper (M4).
 
 [dev-dependencies]
+pgzfs.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true

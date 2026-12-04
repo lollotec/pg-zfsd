@@ -92,6 +92,26 @@ pub struct Config {
     pub listen: Listen,
     #[serde(default)]
     pub auth: Auth,
+    #[serde(default)]
+    pub zfs: ZfsBackend,
+}
+
+/// Which ZFS implementation to use.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ZfsBackend {
+    /// The `zfs` command (milestone M5). (A struct variant, so unknown keys are rejected.)
+    Cli {},
+    /// Plain directories under `root` standing in for datasets: no copy-on-write, so clones
+    /// cost a full copy. For development and tests only. `root` must be empty, missing, or an
+    /// existing fake pool.
+    Fake { root: PathBuf },
+}
+
+impl Default for ZfsBackend {
+    fn default() -> Self {
+        Self::Cli {}
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -119,6 +139,9 @@ pub enum OrphanPolicy {
 pub struct Listen {
     #[serde(default = "defaults::unix_socket")]
     pub unix: PathBuf,
+    /// Group owning the Unix socket (mode 0660); its members may use the API. Without one, only
+    /// root may. Must exist.
+    pub unix_group: Option<String>,
     /// Optional TCP listener. Responses contain passwords: bind to loopback or a trusted
     /// network, or put a TLS-terminating proxy in front.
     pub tcp: Option<SocketAddr>,
@@ -126,7 +149,7 @@ pub struct Listen {
 
 impl Default for Listen {
     fn default() -> Self {
-        Self { unix: defaults::unix_socket(), tcp: None }
+        Self { unix: defaults::unix_socket(), unix_group: None, tcp: None }
     }
 }
 
@@ -178,6 +201,14 @@ impl Config {
         }
         if self.listen.tcp.is_some() && self.auth.token_sha256.is_empty() {
             return Err(Error::Config("listen.tcp requires at least one auth.token_sha256".into()));
+        }
+        for digest in &self.auth.token_sha256 {
+            if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(Error::Config(format!(
+                    "auth.token_sha256 entries must be 64 hex characters (a SHA-256 digest), got {} characters",
+                    digest.len()
+                )));
+            }
         }
         Ok(())
     }
@@ -277,6 +308,8 @@ mod tests {
         assert_eq!(cfg.instances_dataset(), "tank/pgzfsd/instances");
         assert_eq!(cfg.instance_profile.get("fsync").map(String::as_str), Some("off"));
         assert_eq!(cfg.orphan_policy, OrphanPolicy::Warn);
+        assert_eq!(cfg.listen.unix_group.as_deref(), Some("pgzfsd"));
+        assert_eq!(cfg.listen.tcp, None);
         assert_eq!((cfg.template_encoding.as_str(), cfg.template_locale.as_str()), ("UTF8", "C.UTF-8"));
     }
 
@@ -303,8 +336,26 @@ mod tests {
 
     #[test]
     fn tcp_requires_tokens() {
-        let text = include_str!("../../../packaging/config.example.toml").to_owned()
-            + "\n[listen]\ntcp = \"127.0.0.1:7432\"\n";
+        let text = include_str!("../../../packaging/config.example.toml")
+            .replace("# tcp = \"127.0.0.1:7432\"", "tcp = \"127.0.0.1:7432\"");
         assert!(Config::parse(&text).is_err());
+        let digest = "ab".repeat(32);
+        let ok = format!("{text}[auth]\ntoken_sha256 = [\"{digest}\"]\n");
+        assert_eq!(Config::parse(&ok).unwrap().auth.token_sha256, [digest]);
+        for bad in ["abc", &"zz".repeat(32), &"ab".repeat(33)] {
+            let text = format!("{text}[auth]\ntoken_sha256 = [\"{bad}\"]\n");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn zfs_backend() {
+        let base = include_str!("../../../packaging/config.example.toml");
+        assert_eq!(Config::parse(base).unwrap().zfs, ZfsBackend::Cli {});
+        assert_eq!(Config::parse(&format!("{base}\n[zfs]\nbackend = \"cli\"\n")).unwrap().zfs, ZfsBackend::Cli {});
+        let fake = Config::parse(&format!("{base}\n[zfs]\nbackend = \"fake\"\nroot = \"/tmp/x\"\n")).unwrap();
+        assert_eq!(fake.zfs, ZfsBackend::Fake { root: "/tmp/x".into() });
+        assert!(Config::parse(&format!("{base}\n[zfs]\nbackend = \"fake\"\n")).is_err());
+        assert!(Config::parse(&format!("{base}\n[zfs]\nbackend = \"cli\"\nroot = \"/x\"\n")).is_err());
     }
 }

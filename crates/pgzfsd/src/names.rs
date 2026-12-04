@@ -73,7 +73,13 @@ pub fn check_socket_path_fits(instances_mountpoint: &Path) -> Result<()> {
 /// Canonicalize `requested` (resolving symlinks and `..`) and require it to sit under `import_dir`.
 pub fn resolve_import_path(import_dir: &Path, requested: &Path) -> Result<PathBuf> {
     let root = import_dir.canonicalize()?;
-    let path = root.join(requested).canonicalize()?;
+    let path = match root.join(requested).canonicalize() {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::DumpRejected(format!("{} does not exist in import_dir", requested.display())))
+        }
+        Err(e) => return Err(e.into()),
+    };
     if path.starts_with(&root) {
         Ok(path)
     } else {
@@ -130,6 +136,7 @@ mod tests {
         std::os::unix::fs::symlink(base.join("secret"), root.join("link")).unwrap();
 
         assert!(resolve_import_path(&root, Path::new("ok.dump")).is_ok());
+        assert!(matches!(resolve_import_path(&root, Path::new("missing.dump")), Err(Error::DumpRejected(_))));
         assert!(matches!(
             resolve_import_path(&root, Path::new("../secret")),
             Err(Error::ImportPathOutsideRoot(_))

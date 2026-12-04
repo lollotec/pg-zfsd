@@ -70,8 +70,11 @@ pub struct ImportJob {
     pub job_id: Uuid,
     pub template_id: Uuid,
     pub template_name: String,
+    /// The dump, as resolved on the daemon host.
+    pub source: String,
     pub status: JobStatus,
     pub error: Option<String>,
+    /// The last lines of the job log.
     pub log_tail: Vec<String>,
     pub started_at: UnixSeconds,
     pub finished_at: Option<UnixSeconds>,
@@ -84,9 +87,11 @@ pub struct Template {
     pub status: TemplateStatus,
     pub pg_major: u32,
     pub is_head: bool,
-    /// Number of instances referencing this template (current or origin).
+    /// Number of instances referencing this template (current, origin or pending refresh).
     pub instance_refs: u32,
     pub created_at: UnixSeconds,
+    /// Why the import failed.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -95,7 +100,7 @@ pub struct CreateInstanceRequest {
     pub template: Option<String>,
     /// Instance name; generated if omitted. Must match `^[a-z][a-z0-9-]{0,39}$`.
     pub name: Option<String>,
-    /// TTL in seconds; the daemon's `default_ttl` if omitted. `0` means no expiry.
+    /// TTL in seconds; the daemon's `default_ttl_secs` if omitted. `0` means no expiry.
     pub ttl_secs: Option<u64>,
 }
 
@@ -121,8 +126,20 @@ pub struct Instance {
     pub database_url: String,
     pub expires_at: Option<UnixSeconds>,
     pub created_at: UnixSeconds,
+    /// Restarts by the supervisor since the instance was last stable.
+    pub restart_attempts: u32,
+    /// Why the instance is `failed` or `lost`.
+    pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Health {
+    pub status: String,
+    pub version: String,
+}
+
+/// Error body of every non-2xx response. `code` is stable and machine-readable (e.g.
+/// `instance_not_found`); `message` is for people.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiError {
     pub code: String,

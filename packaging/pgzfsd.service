@@ -7,15 +7,28 @@ After=zfs-mount.service zfs.target network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# READY=1 is sent once startup reconciliation is done and the API socket accepts requests, so
+# `systemctl restart pgzfsd && pgzfs create` does not race the socket.
+Type=notify
+NotifyAccess=main
+ExecStartPre=/usr/local/bin/pgzfsd --config /etc/pgzfsd/config.toml --check-config
 ExecStart=/usr/local/bin/pgzfsd --config /etc/pgzfsd/config.toml
 # Runs as root for ZFS operations; postgres processes are spawned as the postgres user.
 User=root
+# The API socket lives here (mode 0660, group listen.unix_group); the directory must be
+# traversable by the group's members.
 RuntimeDirectory=pgzfsd
+RuntimeDirectoryMode=0755
 StateDirectory=pgzfsd
 StateDirectoryMode=0700
 # Postmasters are detached (pg_ctl start) and adopted on restart: don't kill them with the daemon.
 KillMode=process
+# Startup reconciliation can take a while after a crash (stopping leftovers, redoing refreshes).
+TimeoutStartSec=15min
+# On SIGTERM the daemon finishes in-flight operations and the current supervisor pass. If that
+# takes longer, the SIGKILL is safe: the next start's reconciliation rolls interrupted work
+# forward or back, as after a crash.
+TimeoutStopSec=5min
 Restart=on-failure
 RestartSec=2s
 
