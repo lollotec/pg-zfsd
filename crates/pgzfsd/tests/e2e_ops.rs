@@ -303,3 +303,22 @@ async fn destroy_is_idempotent_over_leftovers() {
     env.assert_no_servers();
     let _ = a;
 }
+
+/// PostgreSQL 18's `pg_dump --statistics` adds STATISTICS DATA entries; they are restored as the
+/// app role (which owns the tables) in the main pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn dump_with_statistics() {
+    let env = Env::new(18000, "", "").await;
+    let d = env.d();
+    env.make_dump_with("stats.dump", SHOP_V2, &["--format=c", "--statistics"]).await;
+    let toc = d.cluster_at(env.root.path()).read_toc(&env.imports().join("stats.dump")).await.unwrap();
+    assert!(toc.contains("STATISTICS DATA public items"), "{toc}");
+    env.import("app", "stats.dump").await.unwrap();
+    let a = d.provision(&req(Some("a"))).await.unwrap();
+    let client = connect(&a.database_url).await.unwrap();
+    assert_eq!(count_items(&client).await, 7);
+    let tuples: f32 = client.query_one("SELECT reltuples FROM pg_class WHERE relname = 'items'", &[]).await.unwrap().get(0);
+    assert_eq!(tuples, 7.0);
+    d.destroy("a").await.unwrap();
+    env.assert_no_servers();
+}

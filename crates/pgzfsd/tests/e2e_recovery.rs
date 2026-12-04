@@ -104,13 +104,14 @@ async fn refresh_validation_and_failure_recovery() {
 
     // Rejected before anything is destroyed: the new head needs other binaries.
     let v2 = env.import("app", "seven.dump").await.unwrap();
-    env.tamper(&format!("UPDATE templates SET pg_major = 15 WHERE id = '{v2}'"));
+    let major = pg_major();
+    env.tamper(&format!("UPDATE templates SET pg_major = {} WHERE id = '{v2}'", major - 1));
     let err = d.refresh("a", RefreshMode::Latest).await.unwrap_err();
-    assert!(matches!(err, Error::PgMajorMismatch { template: 15, binaries: 16 }), "{err}");
+    assert!(matches!(err, Error::PgMajorMismatch { template, binaries } if template == major - 1 && binaries == major), "{err}");
     let row = d.state.instance("a").unwrap().unwrap();
     assert_eq!((row.status, row.pending_source, row.template_id), (InstanceStatus::Ready, None, v1));
     assert_eq!(count_items(&client).await, 8, "instance untouched");
-    env.tamper(&format!("UPDATE templates SET pg_major = 16 WHERE id = '{v2}'"));
+    env.tamper(&format!("UPDATE templates SET pg_major = {major} WHERE id = '{v2}'"));
     drop(client);
 
     // Failing after the old clone is gone: `failed`, left alone by the supervisor, and the next

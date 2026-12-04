@@ -49,7 +49,7 @@ impl PgBinaries {
     }
 }
 
-/// `postgres (PostgreSQL) 16.4 (Debian 16.4-1)` → 16.
+/// `postgres (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg24.04+5)` → 18.
 fn parse_version_major(text: &str) -> Option<u32> {
     let rest = text.split("(PostgreSQL)").nth(1)?.trim_start();
     rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
@@ -68,20 +68,21 @@ mod tests {
 
     #[test]
     fn parses_versions() {
-        assert_eq!(parse_version_major("postgres (PostgreSQL) 16.4 (Debian 16.4-1.pgdg)\n"), Some(16));
-        assert_eq!(parse_version_major("postgres (PostgreSQL) 17beta1\n"), Some(17));
+        assert_eq!(parse_version_major("postgres (PostgreSQL) 18.7 (Ubuntu 18.7-1.pgdg24.04+5)\n"), Some(18));
+        assert_eq!(parse_version_major("postgres (PostgreSQL) 19.0 (Ubuntu 19.0-2.pgdg24.04+1)\n"), Some(19));
+        assert_eq!(parse_version_major("postgres (PostgreSQL) 20beta1\n"), Some(20));
         assert_eq!(parse_version_major("something else"), None);
     }
 
     #[test]
     fn data_dir_version_check() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("PG_VERSION"), "15\n").unwrap();
-        let bins = PgBinaries::new("/nonexistent", 16);
+        std::fs::write(dir.path().join("PG_VERSION"), "18\n").unwrap();
+        let bins = PgBinaries::new("/nonexistent", 19);
         assert!(matches!(
             bins.check_data_dir(dir.path()),
-            Err(Error::PgMajorMismatch { template: 15, binaries: 16 })
+            Err(Error::PgMajorMismatch { template: 18, binaries: 19 })
         ));
-        assert!(PgBinaries::new("/nonexistent", 15).check_data_dir(dir.path()).is_ok());
+        assert!(PgBinaries::new("/nonexistent", 18).check_data_dir(dir.path()).is_ok());
     }
 }

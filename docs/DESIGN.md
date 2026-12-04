@@ -17,7 +17,7 @@ Typical consumers are Rails apps and CI jobs that want a fresh `DATABASE_URL`.
 - The interface is a JSON HTTP API, on a Unix socket plus an optional TCP listener with bearer-token auth, and a thin CLI.
 
 **Defaults**
-- One supported PG major version per deployment (configurable). Templates record their major version, and the daemon refuses to start an instance on mismatched binaries.
+- PostgreSQL 18 or later, one major version per deployment (configurable; the config rejects `pg_major` below 18). Dumps made by older `pg_dump` versions can still be imported. Templates record their major version, and the daemon refuses to start an instance on mismatched binaries.
 - TTLs are optional, with a configurable default.
 - Multiple named templates (for example `myapp`, `billing`) are supported, each with its own "latest" pointer. Provisioning uses the default template name if none is given.
 
@@ -223,7 +223,7 @@ Unknown keys are errors in every table except `[instance_profile]`, which is a f
 | Key(s) | Purpose |
 |---|---|
 | `pool_root` | ZFS parent dataset (`<pool>/pgzfsd`) |
-| `pg_bin_dir`, `pg_major` | Postgres binaries and the major version they serve |
+| `pg_bin_dir`, `pg_major` | Postgres binaries and the major version they serve (18 or later) |
 | `os_user` | OS user Postgres runs as |
 | `port_range` | Ports available to instances |
 | `advertise_host` | Host name put in `DATABASE_URL` |
@@ -316,7 +316,7 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
 
 - **Unit tests** (`cargo test`): port allocation; state transitions; GC eligibility rules; settings rendering; `CliZfs` argument construction, output parsing and error classification (with output and messages as OpenZFS prints them), and its process handling against a stub `zfs` (locale, timeout, busy retries, missing binary).
 - **Backend contract** (`tests/zfs_contract.rs`, in every `cargo test`): what the daemon relies on from any `Zfs` backend (§2), run against FakeZfs, and against CliZfs in the real-ZFS run.
-- **End-to-end tests without ZFS** (`cargo test -p pgzfsd --features e2e`, as root). They fail rather than skip without root or the binaries; `PGZFSD_TEST_PG_BIN` overrides the binary directory. Clusters run socket-only so tests never contend for TCP ports, and a drop guard stops them if an assertion fails. These use `FakeZfs` with the real PG16 binaries in `/usr/lib/postgresql/16/bin`. Each test is a short sequence:
+- **End-to-end tests without ZFS** (`cargo test -p pgzfsd --features e2e`, as root). They fail rather than skip without root or the binaries; `PGZFSD_TEST_PG_BIN` overrides the binary directory. Clusters run socket-only so tests never contend for TCP ports, and a drop guard stops them if an assertion fails. These use `FakeZfs` with real PostgreSQL binaries: version `PGZFSD_TEST_PG_MAJOR` (default 18) from `/usr/lib/postgresql/<version>/bin`. CI runs them on 18 and on the newest release, 19. Each test is a short sequence:
   1. Make a small `pg_dump -Fc` fixture.
   2. Import it, provision two instances, and connect with the returned URLs.
   3. Write different data to each and check that they are isolated.
@@ -328,7 +328,7 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
   9. The API through the real CLI code: the whole lifecycle, every error code path, TCP token checks, socket permissions, and a client that disconnects mid-provision (the provision still completes; with operations run inline the test fails).
   10. New datasets that come up unmounted get one `zfs mount` before anything is written into them, or the import or provision fails and the dataset is destroyed. A supervisor pass lists datasets once.
   11. The `pgzfsd` binary with the fake backend: `READY=1` once serving, a second daemon on the same `state_dir` refused, SIGTERM exits cleanly and leaves databases running, and a restart adopts them.
-- **Real-ZFS integration** (on a Linux host or VM with OpenZFS, as root, with PG16 and a `postgres` user). `scripts/zfs-integration.sh` creates a pool named `pgzt-<random>` on a sparse 8 GiB file, with `compression=lz4`. It runs the contract suite and the `e2e_ops`, `e2e_recovery` and `e2e_api` tests against it with CliZfs, then destroys that pool, and never one it did not create:
+- **Real-ZFS integration** (on a Linux host or VM with OpenZFS, as root, with PostgreSQL 18 or later and a `postgres` user). `scripts/zfs-integration.sh` creates a pool named `pgzt-<random>` on a sparse 8 GiB file, with `compression=lz4`. It runs the contract suite and the `e2e_ops`, `e2e_recovery` and `e2e_api` tests against it with CliZfs, then destroys that pool, and never one it did not create:
 
   ```bash
   sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" scripts/zfs-integration.sh

@@ -9,6 +9,10 @@ use serde::Deserialize;
 
 use crate::{Error, Result};
 
+/// The oldest PostgreSQL major version supported, for the binaries the daemon runs (dumps made
+/// by older `pg_dump` versions can still be imported).
+pub const MIN_PG_MAJOR: u32 = 18;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -17,6 +21,7 @@ pub struct Config {
     #[serde(default = "defaults::state_dir")]
     pub state_dir: PathBuf,
     pub pg_bin_dir: PathBuf,
+    /// Major version of the binaries in `pg_bin_dir`; at least [`MIN_PG_MAJOR`].
     pub pg_major: u32,
     #[serde(default = "defaults::os_user")]
     pub os_user: String,
@@ -175,6 +180,12 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.pg_major < MIN_PG_MAJOR {
+            return Err(Error::Config(format!(
+                "pg_major {} is not supported: PostgreSQL {MIN_PG_MAJOR} or later is required",
+                self.pg_major
+            )));
+        }
         if self.port_range.start > self.port_range.end {
             return Err(Error::Config("port_range.start > port_range.end".into()));
         }
@@ -376,6 +387,19 @@ mod tests {
         }
         let ok = format!("hba_allowed_cidrs = [\"10.0.0.0/8\", \"fd00::/8\"]\n{base}");
         Config::parse(&ok).unwrap();
+    }
+
+    #[test]
+    fn requires_postgres_18_or_later() {
+        let base = include_str!("../../../packaging/config.example.toml");
+        for (major, ok) in [(16, false), (17, false), (18, true), (19, true)] {
+            let text = base
+                .replace("pg_major = 18", &format!("pg_major = {major}"))
+                .replace("/usr/lib/postgresql/18/bin", &format!("/usr/lib/postgresql/{major}/bin"));
+            assert_eq!(Config::parse(&text).is_ok(), ok, "pg_major = {major}");
+        }
+        let err = Config::parse(&base.replace("pg_major = 18", "pg_major = 17")).unwrap_err().to_string();
+        assert!(err.contains("PostgreSQL 18 or later"), "{err}");
     }
 
     #[test]

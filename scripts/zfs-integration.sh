@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run the ZFS backend contract suite and the end-to-end tests against real ZFS (CliZfs), on a
 # throwaway file-backed pool. Needs root, OpenZFS (the kernel module plus zfs and zpool), an OS
-# user named postgres, and PostgreSQL 16 binaries (override with PGZFSD_TEST_PG_BIN).
+# user named postgres, and PostgreSQL 18 or later (PGZFSD_TEST_PG_MAJOR, default 18; or point
+# PGZFSD_TEST_PG_BIN at the binaries).
 #
 #   sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" scripts/zfs-integration.sh [cargo test args]
 #

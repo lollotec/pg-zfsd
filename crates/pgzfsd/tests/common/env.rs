@@ -46,7 +46,7 @@ impl Env {
 pool_root = "{pool_root}"
 state_dir = "{state}"
 pg_bin_dir = "{bin}"
-pg_major = {PG_MAJOR}
+pg_major = {pg_major}
 advertise_host = "127.0.0.1"
 import_dir = "{imports}"
 default_template = "app"
@@ -58,6 +58,7 @@ start = {port_start}
 end = {port_end}
 "#,
             pool_root = pool.pool_root,
+            pg_major = pg_major(),
             state = root.path().join("state").display(),
             bin = pg_bin_dir().display(),
             imports = imports.display(),
@@ -110,6 +111,11 @@ end = {port_end}
 
     /// Like [`Env::make_dump`] with a `pg_dump --format` (`c` custom, `d` directory).
     pub async fn make_dump_as(&self, file: &str, sql: &str, format: &str) {
+        self.make_dump_with(file, sql, &[&format!("--format={format}")]).await
+    }
+
+    /// Like [`Env::make_dump`] with these `pg_dump` arguments (a format included).
+    pub async fn make_dump_with(&self, file: &str, sql: &str, pg_dump_args: &[&str]) {
         let src = cluster(&self.root.path().join(format!("src-{file}")));
         prepare(&src);
         src.initdb(&initdb_opts()).await.unwrap();
@@ -119,7 +125,7 @@ end = {port_end}
         src.connect(5432, "shop").await.unwrap().batch_execute(sql).await.unwrap();
         let mut cmd = src.user.command(src.bins.tool("pg_dump"), &src.layout.root);
         cmd.arg("--host").arg(src.layout.run_dir()).args(["--port=5432", "--username=postgres"])
-            .arg(format!("--format={format}")).arg("-f").arg(self.imports().join(file)).arg("shop");
+            .args(pg_dump_args).arg("-f").arg(self.imports().join(file)).arg("shop");
         pgzfsd::pg::runas::run(cmd, "pg_dump", TIMEOUT).await.unwrap();
         stop(&src).await;
         std::fs::remove_dir_all(&src.layout.root).unwrap();

@@ -12,7 +12,7 @@ fn import(s: &State, name: &str, at: i64) -> Uuid {
     let t = NewTemplate {
         id,
         name: name.into(),
-        pg_major: 16,
+        pg_major: 18,
         dataset: format!("tank/pgzfsd/templates/{id}"),
         snapshot: format!("tank/pgzfsd/templates/{id}@ready"),
         created_at: at,
@@ -129,7 +129,7 @@ fn failed_import_does_not_become_head() {
     let t = NewTemplate {
         id,
         name: "app".into(),
-        pg_major: 16,
+        pg_major: 18,
         dataset: "d".into(),
         snapshot: "d@ready".into(),
         created_at: 5,

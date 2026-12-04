@@ -20,13 +20,22 @@ use std::sync::Arc;
 pub mod env;
 pub mod pool;
 
-pub const PG_MAJOR: u32 = 16;
 pub const TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The PostgreSQL major version under test: `PGZFSD_TEST_PG_MAJOR`, default 18 (the oldest
+/// supported).
+pub fn pg_major() -> u32 {
+    match std::env::var("PGZFSD_TEST_PG_MAJOR") {
+        Ok(v) => v.parse().unwrap_or_else(|_| panic!("PGZFSD_TEST_PG_MAJOR={v:?} is not a number")),
+        Err(_) => 18,
+    }
+}
+
+/// `PGZFSD_TEST_PG_BIN`, default `/usr/lib/postgresql/<pg_major>/bin`.
 pub fn pg_bin_dir() -> PathBuf {
     let dir = std::env::var_os("PGZFSD_TEST_PG_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/usr/lib/postgresql/{PG_MAJOR}/bin")));
+        .unwrap_or_else(|| PathBuf::from(format!("/usr/lib/postgresql/{}/bin", pg_major())));
     assert!(dir.join("postgres").exists(), "PostgreSQL binaries not found in {}", dir.display());
     dir
 }
@@ -36,7 +45,7 @@ pub fn require_root() {
 }
 
 pub fn bins() -> PgBinaries {
-    PgBinaries::new(pg_bin_dir(), PG_MAJOR)
+    PgBinaries::new(pg_bin_dir(), pg_major())
 }
 
 pub fn pg_user() -> OsUser {

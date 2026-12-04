@@ -4,8 +4,9 @@
 # or not, are listed before the first table below.
 
 pool_root = "tank/pgzfsd"
-pg_bin_dir = "/usr/lib/postgresql/16/bin"
-pg_major = 16
+# PostgreSQL 18 or later; pg_major must match the binaries in pg_bin_dir.
+pg_bin_dir = "/usr/lib/postgresql/18/bin"
+pg_major = 18
 advertise_host = "localhost"
 # Dumps to import; readable by the postgres user (pg_restore reads them as it), and not inside
 # state_dir (default /var/lib/pgzfsd, root-only).

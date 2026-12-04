@@ -85,24 +85,29 @@ fn entry_tag(line: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
-    // Captured from `pg_restore -l` of a PG16 custom-format dump.
+    // Captured from `pg_restore -l` of a PostgreSQL 18.7 custom-format dump made with
+    // `pg_dump --statistics` (hence the STATISTICS DATA entry).
     const TOC: &str = ";\n\
-; Archive created at 2026-12-04 18:40:00 UTC\n\
+; Archive created at 2026-12-04 20:38:11 UTC\n\
 ;     dbname: shop\n\
+;     Dumped from database version: 18.7 (Ubuntu 18.7-1.pgdg24.04+5)\n\
+;     Dumped by pg_dump version: 18.7 (Ubuntu 18.7-1.pgdg24.04+5)\n\
 ;\n\
 ; Selected TOC Entries:\n\
 ;\n\
-3; 3079 16422 EXTENSION - dblink \n\
-3504; 0 0 COMMENT - EXTENSION dblink \n\
-2; 3079 16385 EXTENSION - pgcrypto \n\
-3505; 0 0 COMMENT - EXTENSION pgcrypto \n\
-4; 3079 16468 EXTENSION - uuid-ossp \n\
-3506; 0 0 COMMENT - EXTENSION \"uuid-ossp\" \n\
-240; 1255 16480 FUNCTION public n_items() postgres\n\
-218; 1259 16470 TABLE public items postgres\n\
-3507; 0 0 COMMENT public TABLE items postgres\n\
-6; 2615 16400 SCHEMA - ext postgres\n\
-3508; 0 0 COMMENT - SCHEMA ext postgres\n";
+9; 2615 16385 SCHEMA - ext postgres\n\
+3520; 0 0 COMMENT - SCHEMA ext postgres\n\
+2; 3079 16386 EXTENSION - dblink \n\
+3521; 0 0 COMMENT - EXTENSION dblink \n\
+3; 3079 16432 EXTENSION - pgcrypto \n\
+3522; 0 0 COMMENT - EXTENSION pgcrypto \n\
+4; 3079 16470 EXTENSION - uuid-ossp \n\
+3523; 0 0 COMMENT - EXTENSION \"uuid-ossp\" \n\
+324; 1255 16486 FUNCTION public n_items() postgres\n\
+224; 1259 16481 TABLE public items postgres\n\
+3524; 0 0 COMMENT public TABLE items postgres\n\
+3513; 0 16481 TABLE DATA public items postgres\n\
+3525; 0 0 STATISTICS DATA public items \n";
 
     #[test]
     fn finds_required_extensions() {
@@ -117,11 +122,19 @@ mod tests {
 
     #[test]
     fn passes_partition_the_toc() {
-        assert_eq!(entries(&schema_entries(TOC)), ["6; 2615 16400 SCHEMA - ext postgres"]);
+        assert_eq!(entries(&schema_entries(TOC)), ["9; 2615 16385 SCHEMA - ext postgres"]);
         assert_eq!(entries(&extension_entries(TOC)).len(), 3);
         let main = main_entries(TOC);
         assert!(!main.contains("EXTENSION") && !main.contains("SCHEMA - ext"), "{main}");
-        for kept in ["FUNCTION public n_items()", "TABLE public items", "COMMENT public TABLE items", "COMMENT - SCHEMA ext", "; Archive created"] {
+        for kept in [
+            "FUNCTION public n_items()",
+            "TABLE public items",
+            "COMMENT public TABLE items",
+            "TABLE DATA public items",
+            "STATISTICS DATA public items",
+            "COMMENT - SCHEMA ext",
+            "; Archive created",
+        ] {
             assert!(main.contains(kept), "{kept} missing");
         }
         // Every entry is in exactly one pass, except comments on extensions, which none restore.
@@ -136,19 +149,25 @@ mod tests {
 
     #[test]
     fn extracts_create_extension_statements() {
-        // `pg_restore --file=-` output from PostgreSQL 16.15.
-        let sql = "\\restrict nPenslVBhbmQkZgONORsdmu9pqNX0nqrsTiHCog3gdhIZFxI1tdQ\n\
+        // `pg_restore --file=- --use-list=<extension entries>` output from PostgreSQL 18.7.
+        let sql = "\\restrict JhPolw3q0d8RNjjUW7h5TLpL2T4gbAmalKTzXEb8qgg9UDGghJza1VvA82frbcP\n\
 SET statement_timeout = 0;\n\
+SET transaction_timeout = 0;\n\
 SELECT pg_catalog.set_config('search_path', '', false);\n\
 --\n\
--- Name: pgcrypto; Type: EXTENSION; Schema: -; Owner: -\n\
+-- Name: dblink; Type: EXTENSION; Schema: -; Owner: -\n\
 --\n\
+CREATE EXTENSION IF NOT EXISTS dblink WITH SCHEMA public;\n\
+COMMENT ON EXTENSION dblink IS 'connect to other PostgreSQL databases from within a database';\n\
 CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA ext;\n\
+COMMENT ON EXTENSION pgcrypto IS 'cryptographic functions';\n\
 CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" WITH SCHEMA public;\n\
-\\unrestrict nPenslVBhbmQkZgONORsdmu9pqNX0nqrsTiHCog3gdhIZFxI1tdQ\n";
+COMMENT ON EXTENSION \"uuid-ossp\" IS 'generate universally unique identifiers (UUIDs)';\n\
+\\unrestrict JhPolw3q0d8RNjjUW7h5TLpL2T4gbAmalKTzXEb8qgg9UDGghJza1VvA82frbcP\n";
         assert_eq!(
             create_extension_statements(sql),
             [
+                "CREATE EXTENSION IF NOT EXISTS dblink WITH SCHEMA public;",
                 "CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA ext;",
                 "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\" WITH SCHEMA public;"
             ]

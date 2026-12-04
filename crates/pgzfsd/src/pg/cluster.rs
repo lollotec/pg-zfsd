@@ -480,7 +480,7 @@ mod tests {
 
     fn cluster(root: &Path) -> Cluster {
         Cluster::new(
-            PgBinaries::new("/nonexistent", 16),
+            PgBinaries::new("/nonexistent", 18),
             OsUser { name: "nobody".into(), uid: 0, gid: 0 },
             ClusterLayout::new(root),
         )

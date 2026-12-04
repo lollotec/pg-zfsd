@@ -27,7 +27,8 @@ The architecture is described in [docs/DESIGN.md](docs/DESIGN.md); milestones ar
 
 ## Installing
 
-On a Linux host with OpenZFS, PostgreSQL (one major version, e.g. 16) and a `postgres` OS user:
+On a Linux host with OpenZFS, PostgreSQL 18 or later (one major version per daemon; packages from
+[apt.postgresql.org](https://wiki.postgresql.org/wiki/Apt) on Debian and Ubuntu) and a `postgres` OS user:
 
 ```bash
 cargo build --release
@@ -76,8 +77,8 @@ Users in the socket's group (`listen.unix_group`) may use the API. See
 cargo test
 ```
 
-End-to-end tests run real PostgreSQL (default `/usr/lib/postgresql/16/bin`, override with
-`PGZFSD_TEST_PG_BIN`) with the directory-backed `FakeZfs` backend. They must run as root, and
+End-to-end tests run real PostgreSQL (version `PGZFSD_TEST_PG_MAJOR`, default 18, from
+`/usr/lib/postgresql/<version>/bin`; override the directory with `PGZFSD_TEST_PG_BIN`) with the directory-backed `FakeZfs` backend. They must run as root, and
 the OS must have a `postgres` user:
 
 ```bash

@@ -246,7 +246,7 @@ async fn daemon_binary_lifecycle() {
             r#"pool_root = "{pool_root}"
 state_dir = "{state}"
 pg_bin_dir = "{bin}"
-pg_major = {PG_MAJOR}
+pg_major = {pg_major}
 advertise_host = "127.0.0.1"
 import_dir = "{imports}"
 default_template = "app"
@@ -267,6 +267,7 @@ unix_group = "postgres"
             imports = env.imports().display(),
             socket = socket.display(),
             pool_root = pool.pool_root,
+            pg_major = pg_major(),
             zfs = pool.config_table(),
         ),
     )
