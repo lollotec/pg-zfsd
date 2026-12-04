@@ -29,6 +29,9 @@ Typical consumers are Rails apps and CI jobs that want a fresh `DATABASE_URL`.
 - Every Postgres process (`initdb`, `pg_ctl`, `postgres`, `pg_restore`) is spawned as the unprivileged `postgres` OS user. This uses `std::os::unix::process::CommandExt::uid/gid`, because Postgres refuses to run as root.
 - Postmasters are started via `pg_ctl start -w`, so they detach from the daemon. The daemon tracks them through `postmaster.pid` plus a pidfd. This gives one uniform code path for instances it started and instances it *adopts* after a daemon restart.
 - The systemd unit uses `KillMode=process`, so restarting or upgrading the daemon does not bounce every database.
+- Child tools run with a cleared environment (so `PG*` variables can't redirect them), `LC_ALL=C`, null stdin, and kill-on-drop under a timeout. `pg_ctl start` always gets `-l <log>` and file (never pipe) stdio. `pg_ctl` calls `setsid()` and redirects the postmaster to the log, so the postmaster never holds the daemon's pipes and leads its own process group.
+- **Stopping** escalates `pg_ctl stop -m fast` → `-m immediate` → SIGKILL of the postmaster's process group, and returns only once the postmaster has actually exited. `pg_ctl stop -w` returns when the pid file is removed, while the process may still hold files open, and a `zfs destroy` at that moment fails with "dataset is busy".
+- **Liveness** (`running_pid`) trusts `postmaster.pid` only if its data-directory line names this `pgdata` (a clone carries the template's file), and `/proc/<pid>/cwd` is this `pgdata` too, which guards against PID reuse.
 
 ## 2. ZFS dataset layout
 
@@ -69,7 +72,7 @@ All operations are idempotent and run under a per-instance async mutex (or per t
 
 ### Import (async job)
 1. Insert the `templates` row with status `importing`, then `zfs create templates/<tid>` with tags, then chown.
-2. Run `initdb -D pgdata -U postgres --auth-local=peer --auth-host=scram-sha-256` with the configured encoding and locale.
+2. Run `initdb -D pgdata -U postgres --auth-local=peer --auth-host=scram-sha-256` with the configured `template_encoding` and `template_locale`.
 3. Start Postgres with `listen_addresses=''` (socket only), using import-tuned `-c` flags: `fsync=off`, `wal_level=minimal`, `max_wal_senders=0`, `autovacuum=off`, a large `maintenance_work_mem`.
 4. Create the app role and database.
 5. Restore the dump.
@@ -88,7 +91,7 @@ The source is a server-local path. It is **canonicalized** (symlinks and `..` re
 ### Provision (synchronous, seconds)
 1. In one SQLite transaction: resolve `template_heads[name]`, allocate a port from the configured range, generate a name if none is given, generate a password, and insert an `instances` row (status `provisioning`, both `template_id` and `origin_template_id` set to the resolved template). Because the template reference is written in the same transaction that reads "latest", GC can never remove a template from under an in-flight provision.
 2. Run `zfs clone -o refquota=… -o pgzfsd:… templates/<tid>@ready instances/<name>`.
-3. **Fix-ups.** Remove any stale `postmaster.pid` and `postmaster.opts`, write `conf/pg_hba.conf` and `conf/pg_ident.conf`, and create `run/` and `log/`.
+3. **Fix-ups.** Remove any stale `postmaster.pid` and `postmaster.opts`, write `conf/pg_hba.conf` and `conf/pg_ident.conf`, create `run/` and `log/`, and empty `run/` of sockets and lock files carried over from the template.
 4. Start Postgres with `pg_ctl start -w -o "-c port=… -c unix_socket_directories=<run> -c hba_file=<conf/pg_hba.conf> -c listen_addresses=<cfg> <instance profile settings>"`. Command-line settings override the template's `postgresql.conf`, so the template needs no per-instance config.
 5. Connect through the socket as `postgres` (peer auth) and run `ALTER ROLE <app> PASSWORD '<pw>'`.
 6. Mark the instance `ready` and return `{name, port, database_url, template, expires_at}`.
@@ -165,6 +168,7 @@ The CLI `pgzfs` mirrors these endpoints. For example, `pgzfs create --template m
 | `advertise_host` | Host name put in `DATABASE_URL` |
 | `instance_listen_addresses`, `hba_allowed_cidrs` | Network exposure of instances |
 | `app_role`, `app_database` | Role and database created in templates |
+| `template_encoding`, `template_locale` | `initdb` encoding and locale for new templates (default `UTF8`, `C.UTF-8`) |
 | `default_template` | Template used when provisioning names none |
 | `default_ttl_secs` | TTL applied when none is given |
 | `max_instances`, `instance_refquota` | Capacity limits |
@@ -187,11 +191,14 @@ crates/pgzfsd/             daemon (lib + bin)
   src/zfs/{mod.rs,cli.rs,fake.rs}
                            trait Zfs { create, clone, snapshot, destroy, list, get/set props, mountpoint }
                            CliZfs runs `zfs -H -p`. FakeZfs copies directories under a temp root,
-                           which enables end-to-end tests without ZFS.
+                           which enables end-to-end tests without ZFS. It keeps one flat directory
+                           per dataset plus a JSON metadata file, stages copies and renames them
+                           into place, and on open discards anything the metadata doesn't know,
+                           so a crash leaves only states real ZFS could also be in.
                            The trait uses `impl Future` methods, so it is not dyn-compatible:
                            the backend is chosen at runtime through the `AnyZfs` enum, which
                            implements `Zfs` by delegating to the selected variant.
-  src/pg/{binaries.rs,cluster.rs,settings.rs}
+  src/pg/{binaries.rs,cluster.rs,runas.rs,settings.rs}
                            initdb, pg_ctl start/stop, readiness wait, pg_restore, run-as-user, version check
   src/state/{mod.rs,migrations/}
                            SQLite access and schema migrations
@@ -204,7 +211,7 @@ packaging/pgzfsd.service   systemd unit (KillMode=process)
 docs/DESIGN.md
 ```
 
-**Candidate crates.** Check current versions and maintenance status at implementation time rather than pinning them now.
+**Crates.** In use since M1: `tokio`, `rusqlite` (with bundled SQLite), `tokio-postgres`, `nix`, `serde`, `toml`, `clap`, `tracing`, `uuid`, `thiserror` and `anyhow`, with `tempfile` for tests. The rest are candidates; check current versions and maintenance status when each milestone adds them.
 
 | Purpose | Crate |
 |---|---|
@@ -223,7 +230,7 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
 
 ## 9. Milestones
 
-- **M1.** Workspace, config, the `Zfs` trait with `FakeZfs`, `pg::cluster` (initdb, start, stop, run-as-user), and the SQLite state layer.
+- **M1 (done).** Workspace, config, the `Zfs` trait with `FakeZfs`, `pg::cluster` (initdb, start, stop with escalation, liveness, superuser connect, dump check and restore, run-as-user), and the SQLite state layer (foreign keys enforced, migrations via `user_version`, and the import, provision, refresh and GC transactions).
 - **M2.** Import, provision and destroy with `FakeZfs` and real PG16, plus the shared `clone_and_start` routine.
 - **M3.** Refresh in both modes, template GC, the TTL reaper, startup reconciliation and the supervisor.
 - **M4.** HTTP API, auth, the CLI and the systemd unit.
@@ -232,7 +239,7 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
 ## 10. Verification
 
 - **Unit tests** (`cargo test`): port allocation; state transitions; GC eligibility rules; settings rendering; `CliZfs` command construction and output parsing (using recorded `zfs -H -p` output).
-- **End-to-end tests without ZFS** (`cargo test --features e2e`, as root). These use `FakeZfs` with the real PG16 binaries in `/usr/lib/postgresql/16/bin`. Each test is a short sequence:
+- **End-to-end tests without ZFS** (`cargo test -p pgzfsd --features e2e`, as root). They fail rather than skip without root or the binaries; `PGZFSD_TEST_PG_BIN` overrides the binary directory. Clusters run socket-only so tests never contend for TCP ports, and a drop guard stops them if an assertion fails. These use `FakeZfs` with the real PG16 binaries in `/usr/lib/postgresql/16/bin`. Each test is a short sequence:
   1. Make a small `pg_dump -Fc` fixture.
   2. Import it, provision two instances, and connect with the returned URLs.
   3. Write different data to each and check that they are isolated.

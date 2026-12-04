@@ -1,4 +1,7 @@
 -- pg-zfsd state schema (DESIGN.md §3). SQLite, WAL mode, file mode 0600.
+-- Foreign keys are enforced (PRAGMA foreign_keys=ON on every connection). Instance references
+-- to templates use the default RESTRICT, so a template still in use can never be deleted; import
+-- job history goes with its template.
 
 CREATE TABLE templates (
     id          TEXT PRIMARY KEY,               -- uuid
@@ -38,7 +41,7 @@ CREATE TABLE instances (
 
 CREATE TABLE import_jobs (
     id          TEXT PRIMARY KEY,
-    template_id TEXT NOT NULL REFERENCES templates(id),
+    template_id TEXT NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
     source      TEXT NOT NULL,
     status      TEXT NOT NULL CHECK (status IN ('running','succeeded','failed')),
     log_path    TEXT NOT NULL,

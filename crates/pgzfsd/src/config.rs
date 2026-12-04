@@ -30,6 +30,12 @@ pub struct Config {
     pub app_role: String,
     #[serde(default = "defaults::app_database")]
     pub app_database: String,
+    /// `initdb --encoding` for new templates.
+    #[serde(default = "defaults::template_encoding")]
+    pub template_encoding: String,
+    /// `initdb --locale` for new templates.
+    #[serde(default = "defaults::template_locale")]
+    pub template_locale: String,
     pub default_template: Option<String>,
     /// Seconds; `None` or `0` means instances do not expire by default.
     pub default_ttl_secs: Option<u64>,
@@ -147,6 +153,8 @@ mod defaults {
     pub fn hba_allowed_cidrs() -> Vec<String> { vec!["127.0.0.1/32".into(), "::1/128".into()] }
     pub fn app_role() -> String { "app".into() }
     pub fn app_database() -> String { "app".into() }
+    pub fn template_encoding() -> String { "UTF8".into() }
+    pub fn template_locale() -> String { "C.UTF-8".into() }
     pub fn max_instances() -> usize { 50 }
     pub fn import_jobs() -> u32 { 4 }
     pub fn max_restart_attempts() -> u32 { 5 }
@@ -178,6 +186,7 @@ mod tests {
         assert_eq!(cfg.instances_dataset(), "tank/pgzfsd/instances");
         assert_eq!(cfg.instance_profile.get("fsync").map(String::as_str), Some("off"));
         assert_eq!(cfg.orphan_policy, OrphanPolicy::Warn);
+        assert_eq!((cfg.template_encoding.as_str(), cfg.template_locale.as_str()), ("UTF8", "C.UTF-8"));
     }
 
     #[test]

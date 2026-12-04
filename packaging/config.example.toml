@@ -8,6 +8,9 @@ import_dir = "/var/lib/pgzfsd/imports"
 default_template = "myapp"
 default_ttl_secs = 86400            # 24h; 0 = no expiry
 instance_refquota = "20G"
+# initdb settings for new templates.
+# template_encoding = "UTF8"
+# template_locale = "C.UTF-8"
 
 [port_range]
 start = 6000

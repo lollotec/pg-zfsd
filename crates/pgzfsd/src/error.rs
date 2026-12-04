@@ -18,6 +18,8 @@ pub enum Error {
     PortsExhausted,
     #[error("instance limit reached ({0})")]
     InstanceLimit(usize),
+    #[error("invalid state: {0}")]
+    InvalidState(String),
     #[error("template requires PostgreSQL {template}, but binaries serve {binaries}")]
     PgMajorMismatch { template: u32, binaries: u32 },
     #[error("zfs: {0}")]
@@ -26,8 +28,30 @@ pub enum Error {
     Postgres(String),
     #[error("config: {0}")]
     Config(String),
+    #[error("state database: {0}")]
+    State(String),
     #[error("not implemented yet: {0} (see docs/DESIGN.md §9)")]
     Unimplemented(&'static str),
     #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl From<tokio_postgres::Error> for Error {
+    fn from(e: tokio_postgres::Error) -> Self {
+        match e.as_db_error() {
+            Some(db) => Error::Postgres(format!("{}: {}", db.code().code(), db.message())),
+            None => {
+                let mut msg = e.to_string();
+                let mut src = std::error::Error::source(&e);
+                while let Some(s) = src {
+                    msg.push_str(": ");
+                    msg.push_str(&s.to_string());
+                    src = s.source();
+                }
+                Error::Postgres(msg)
+            }
+        }
+    }
 }

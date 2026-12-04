@@ -2,4 +2,5 @@
 
 pub mod binaries;
 pub mod cluster;
+pub mod runas;
 pub mod settings;

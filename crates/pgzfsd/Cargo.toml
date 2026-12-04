@@ -12,13 +12,18 @@ e2e = []
 pgzfs-types.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+nix.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-postgres.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-# Added as milestones land (see docs/DESIGN.md §8): rusqlite (M1), tokio-postgres (M2),
-# nix (M3), axum/hyper (M4), rand (M2).
+# Added as milestones land (see docs/DESIGN.md §8): rand (M2), axum/hyper (M4).
+
+[dev-dependencies]
+tempfile.workspace = true

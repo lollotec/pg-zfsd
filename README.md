@@ -7,8 +7,9 @@ from ZFS copy-on-write clones of the latest imported template database.
 pg_dump file ──import──▶ templates/<id>@ready ──zfs clone──▶ instances/<name> ──▶ DATABASE_URL
 ```
 
-**Status:** design and scaffold. The architecture is described in [docs/DESIGN.md](docs/DESIGN.md);
-implementation proceeds through milestones M1–M5 (§9).
+**Status:** M1 of five milestones is done: ZFS abstraction with a directory-backed fake,
+PostgreSQL process control, and the SQLite state layer. The daemon does not serve requests yet.
+The architecture is described in [docs/DESIGN.md](docs/DESIGN.md); milestones are in §9.
 
 ## Layout
 
@@ -25,5 +26,12 @@ implementation proceeds through milestones M1–M5 (§9).
 cargo test
 ```
 
-End-to-end tests (from M2) run as root against real PostgreSQL binaries with the directory-backed
-`FakeZfs` backend; real-ZFS integration tests need a host with OpenZFS (DESIGN.md §10).
+End-to-end tests run real PostgreSQL (default `/usr/lib/postgresql/16/bin`, override with
+`PGZFSD_TEST_PG_BIN`) with the directory-backed `FakeZfs` backend. They must run as root, and
+the OS must have a `postgres` user:
+
+```bash
+cargo test -p pgzfsd --features e2e
+```
+
+Real-ZFS integration tests need a host with OpenZFS (DESIGN.md §10).

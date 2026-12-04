@@ -1,0 +1,100 @@
+//! Helpers for the root + real-PostgreSQL end-to-end tests (`--features e2e`).
+//!
+//! These tests never skip silently: without root or the binaries they fail.
+
+#![allow(dead_code)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use pgzfsd::pg::binaries::PgBinaries;
+use pgzfsd::pg::cluster::{Cluster, ClusterLayout, InitdbOptions, StopMode};
+use pgzfsd::pg::runas::OsUser;
+use pgzfsd::pg::settings;
+
+pub const PG_MAJOR: u32 = 16;
+pub const TIMEOUT: Duration = Duration::from_secs(60);
+
+pub fn pg_bin_dir() -> PathBuf {
+    let dir = std::env::var_os("PGZFSD_TEST_PG_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/usr/lib/postgresql/{PG_MAJOR}/bin")));
+    assert!(dir.join("postgres").exists(), "PostgreSQL binaries not found in {}", dir.display());
+    dir
+}
+
+pub fn require_root() {
+    assert!(nix::unistd::geteuid().is_root(), "e2e tests must run as root");
+}
+
+pub fn bins() -> PgBinaries {
+    PgBinaries::new(pg_bin_dir(), PG_MAJOR)
+}
+
+pub fn pg_user() -> OsUser {
+    OsUser::lookup("postgres").expect("an OS user named postgres")
+}
+
+/// A short temp dir under /tmp (socket paths are length-limited), traversable by `postgres`.
+pub fn temp_root() -> tempfile::TempDir {
+    let dir = tempfile::Builder::new().prefix("pgz").tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for anc in dir.path().ancestors() {
+        let mode = std::fs::metadata(anc).unwrap().permissions().mode();
+        assert!(mode & 0o001 != 0, "{} is not traversable by postgres", anc.display());
+    }
+    dir
+}
+
+pub fn initdb_opts() -> InitdbOptions {
+    InitdbOptions { encoding: "UTF8".into(), locale: "C.UTF-8".into(), no_sync: true }
+}
+
+pub fn cluster(root: &Path) -> Cluster {
+    Cluster::new(bins(), pg_user(), ClusterLayout::new(root))
+}
+
+pub fn prepare(c: &Cluster) {
+    c.prepare(
+        &settings::render_hba("app", "app", &["127.0.0.1/32".into()]),
+        &settings::render_ident("postgres"),
+    )
+    .unwrap();
+}
+
+/// Socket-only settings, so parallel tests never contend for TCP ports.
+pub fn socket_only(c: &Cluster, port: u16) -> std::collections::BTreeMap<String, String> {
+    let profile = [("fsync", "off"), ("shared_buffers", "16MB"), ("max_connections", "20")]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    settings::instance_settings(port, &c.layout.run_dir(), &c.layout.conf_dir(), "", &profile)
+}
+
+/// Stops the cluster synchronously on drop, so a failed assertion never leaks a postmaster.
+pub struct StopOnDrop(pub Cluster);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if matches!(self.0.running_pid(), Ok(Some(_))) {
+            let _ = std::process::Command::new(self.0.bins.tool("pg_ctl"))
+                .args(["stop", "-m", "immediate", "-w", "-D"])
+                .arg(self.0.layout.pgdata())
+                .current_dir(&self.0.layout.root)
+                .env_clear()
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .uid(self.0.user.uid)
+                .gid(self.0.user.gid)
+                .status();
+        }
+    }
+}
+
+use std::os::unix::process::CommandExt as _;
+
+pub async fn stop(c: &Cluster) {
+    c.stop(StopMode::Fast, TIMEOUT).await.unwrap();
+    assert_eq!(c.running_pid().unwrap(), None);
+}
