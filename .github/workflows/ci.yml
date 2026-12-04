@@ -1,0 +1,65 @@
+# Formatting, lints, unit tests, and the end-to-end tests against real PostgreSQL (with the
+# directory-backed FakeZfs backend) on every supported PostgreSQL major version: 18, the oldest
+# supported, and the newest release. Real ZFS is covered by zfs-integration.yml.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --features pgzfsd/e2e --locked -- -D warnings
+
+  test:
+    # Unit tests and the ZFS backend contract suite (on FakeZfs); no root needed.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: cargo test --workspace --locked
+
+  e2e:
+    name: e2e (PostgreSQL ${{ matrix.pg }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [18, 19]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install PostgreSQL ${{ matrix.pg }}
+        run: sudo scripts/install-postgres.sh ${{ matrix.pg }}
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: End-to-end tests (as root)
+        run: |
+          sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            PGZFSD_TEST_PG_MAJOR=${{ matrix.pg }} \
+            cargo test --workspace --features pgzfsd/e2e --locked

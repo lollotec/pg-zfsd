@@ -93,5 +93,11 @@ on a file-backed pool it creates and destroys (DESIGN.md §10):
 sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" scripts/zfs-integration.sh
 ```
 
-The `zfs-integration` GitHub Actions workflow runs the same script on a hosted Ubuntu runner for
-pushes and pull requests that touch the code, and on demand.
+GitHub Actions runs two workflows. `ci` checks formatting (`cargo fmt`), runs clippy with
+warnings as errors, and runs the unit tests and the end-to-end tests on PostgreSQL 18 and 19 for
+every push and pull request. `zfs-integration` runs the real-ZFS script on both versions for
+changes to the code. To install a PostgreSQL version the way CI does (Debian or Ubuntu):
+
+```bash
+sudo scripts/install-postgres.sh 18
+```

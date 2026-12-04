@@ -1,6 +1,6 @@
 # Runs the ZFS backend contract suite and the end-to-end tests against real ZFS (CliZfs) on a
 # GitHub-hosted runner, via scripts/zfs-integration.sh: a throwaway file-backed pool, created
-# and destroyed by the script. Needs the zfs kernel module, which Ubuntu ships for its kernels;
+# and destroyed by the script. On PostgreSQL 18 (the oldest supported) and the newest release. Needs the zfs kernel module, which Ubuntu ships for its kernels;
 # if the runner's kernel has none, the "Load ZFS" step fails and says so.
 name: zfs-integration
 
@@ -10,6 +10,7 @@ on:
     paths:
       - "crates/**"
       - "scripts/zfs-integration.sh"
+      - "scripts/install-postgres.sh"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/zfs-integration.yml"
@@ -17,6 +18,7 @@ on:
     paths:
       - "crates/**"
       - "scripts/zfs-integration.sh"
+      - "scripts/install-postgres.sh"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/zfs-integration.yml"
@@ -30,20 +32,21 @@ concurrency:
 
 jobs:
   real-zfs:
+    name: real-zfs (PostgreSQL ${{ matrix.pg }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [18, 19]
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install ZFS and PostgreSQL 16
+      - name: Install ZFS and PostgreSQL ${{ matrix.pg }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y zfsutils-linux postgresql-16
-          # Postgres runs per test, as the postgres user the package created; the packaged
-          # cluster is not needed.
-          sudo systemctl stop postgresql || true
-          id postgres
-          /usr/lib/postgresql/16/bin/postgres --version
+          sudo apt-get install -y zfsutils-linux
+          sudo scripts/install-postgres.sh ${{ matrix.pg }}
 
       - name: Load ZFS
         run: |
@@ -64,4 +67,4 @@ jobs:
       - name: Real-ZFS tests
         run: |
           sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
-            scripts/zfs-integration.sh
+            PGZFSD_TEST_PG_MAJOR=${{ matrix.pg }} scripts/zfs-integration.sh
