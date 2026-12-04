@@ -30,11 +30,7 @@ pub struct DatasetInfo {
 /// Operations on a missing dataset or snapshot fail with [`crate::Error::DatasetNotFound`]
 /// (except `destroy_recursive`, where it is a no-op).
 pub trait Zfs: Send + Sync {
-    fn create(
-        &self,
-        dataset: &str,
-        props: &BTreeMap<String, String>,
-    ) -> impl Future<Output = Result<()>> + Send;
+    fn create(&self, dataset: &str, props: &BTreeMap<String, String>) -> impl Future<Output = Result<()>> + Send;
 
     fn snapshot(&self, snapshot: &str) -> impl Future<Output = Result<()>> + Send;
 

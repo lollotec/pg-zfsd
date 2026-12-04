@@ -12,10 +12,7 @@ use crate::{Error, Result};
 
 /// Lowest port in `range` that is not in `used` and passes `usable`.
 pub fn allocate(range: &RangeInclusive<u16>, used: &BTreeSet<u16>, usable: &dyn Fn(u16) -> bool) -> Result<u16> {
-    range
-        .clone()
-        .find(|p| !used.contains(p) && usable(*p))
-        .ok_or(Error::PortsExhausted)
+    range.clone().find(|p| !used.contains(p) && usable(*p)).ok_or(Error::PortsExhausted)
 }
 
 /// Whether nothing on the host is listening on TCP `port` (IPv4 or IPv6, any address).

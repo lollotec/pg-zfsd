@@ -57,9 +57,7 @@ fn parse_version_major(text: &str) -> Option<u32> {
 
 pub fn read_pg_version(pgdata: &Path) -> Result<u32> {
     let text = std::fs::read_to_string(pgdata.join("PG_VERSION"))?;
-    text.trim()
-        .parse()
-        .map_err(|_| Error::Postgres(format!("unparseable PG_VERSION: {text:?}")))
+    text.trim().parse().map_err(|_| Error::Postgres(format!("unparseable PG_VERSION: {text:?}")))
 }
 
 #[cfg(test)]
@@ -79,10 +77,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("PG_VERSION"), "18\n").unwrap();
         let bins = PgBinaries::new("/nonexistent", 19);
-        assert!(matches!(
-            bins.check_data_dir(dir.path()),
-            Err(Error::PgMajorMismatch { template: 18, binaries: 19 })
-        ));
+        assert!(matches!(bins.check_data_dir(dir.path()), Err(Error::PgMajorMismatch { template: 18, binaries: 19 })));
         assert!(PgBinaries::new("/nonexistent", 18).check_data_dir(dir.path()).is_ok());
     }
 }

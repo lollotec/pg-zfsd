@@ -72,11 +72,8 @@ pub fn cluster(root: &Path) -> Cluster {
 }
 
 pub fn prepare(c: &Cluster) {
-    c.prepare(
-        &settings::render_hba("app", "app", &["127.0.0.1/32".into()]),
-        &settings::render_ident("postgres"),
-    )
-    .unwrap();
+    c.prepare(&settings::render_hba("app", "app", &["127.0.0.1/32".into()]), &settings::render_ident("postgres"))
+        .unwrap();
 }
 
 /// Socket-only settings, so parallel tests never contend for TCP ports.

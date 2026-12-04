@@ -124,8 +124,13 @@ end = {port_end}
         src.connect(5432, "postgres").await.unwrap().batch_execute("CREATE DATABASE shop").await.unwrap();
         src.connect(5432, "shop").await.unwrap().batch_execute(sql).await.unwrap();
         let mut cmd = src.user.command(src.bins.tool("pg_dump"), &src.layout.root);
-        cmd.arg("--host").arg(src.layout.run_dir()).args(["--port=5432", "--username=postgres"])
-            .args(pg_dump_args).arg("-f").arg(self.imports().join(file)).arg("shop");
+        cmd.arg("--host")
+            .arg(src.layout.run_dir())
+            .args(["--port=5432", "--username=postgres"])
+            .args(pg_dump_args)
+            .arg("-f")
+            .arg(self.imports().join(file))
+            .arg("shop");
         pgzfsd::pg::runas::run(cmd, "pg_dump", TIMEOUT).await.unwrap();
         stop(&src).await;
         std::fs::remove_dir_all(&src.layout.root).unwrap();
@@ -159,10 +164,8 @@ end = {port_end}
         if self.pool.is_real() {
             procs.extend(pgzfsd::procfs::processes_with_cwd_in(&self.pool.data_root));
         }
-        let procs: Vec<_> = procs
-            .into_iter()
-            .filter(|p| p.exe.as_ref().is_some_and(|e| e.ends_with("postgres")))
-            .collect();
+        let procs: Vec<_> =
+            procs.into_iter().filter(|p| p.exe.as_ref().is_some_and(|e| e.ends_with("postgres"))).collect();
         assert!(procs.is_empty(), "servers left running: {procs:?}");
     }
 }

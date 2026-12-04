@@ -176,8 +176,13 @@ impl State {
             "INSERT INTO templates (id, name, status, pg_major, dataset, snapshot, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
-                t.id.to_string(), t.name, TemplateStatus::Importing.as_str(), t.pg_major,
-                t.dataset, t.snapshot, t.created_at
+                t.id.to_string(),
+                t.name,
+                TemplateStatus::Importing.as_str(),
+                t.pg_major,
+                t.dataset,
+                t.snapshot,
+                t.created_at
             ],
         )?;
         tx.execute(
@@ -344,8 +349,8 @@ impl State {
         if query_instance(&tx, &new.name)?.is_some() {
             return Err(Error::InstanceExists(new.name.clone()));
         }
-        let template_id = head_id(&tx, &new.template_name)?
-            .ok_or_else(|| Error::NoTemplate(new.template_name.clone()))?;
+        let template_id =
+            head_id(&tx, &new.template_name)?.ok_or_else(|| Error::NoTemplate(new.template_name.clone()))?;
         let used = {
             let mut stmt = tx.prepare("SELECT port FROM instances")?;
             let ports = stmt.query_map([], |r| r.get::<_, u16>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
@@ -386,10 +391,9 @@ impl State {
     }
 
     pub fn set_desired(&self, name: &str, desired: Desired) -> Result<()> {
-        let changed = self.conn().execute(
-            "UPDATE instances SET desired = ?2 WHERE name = ?1",
-            params![name, desired.as_str()],
-        )?;
+        let changed = self
+            .conn()
+            .execute("UPDATE instances SET desired = ?2 WHERE name = ?1", params![name, desired.as_str()])?;
         expect_one(changed, name)
     }
 
@@ -401,8 +405,9 @@ impl State {
         let inst = query_instance(&conn, name)?.ok_or_else(|| Error::InstanceNotFound(name.to_owned()))?;
         refreshable(&inst)?;
         let target = match mode {
-            RefreshMode::Latest => head_id(&conn, &inst.template_name)?
-                .ok_or_else(|| Error::NoTemplate(inst.template_name.clone()))?,
+            RefreshMode::Latest => {
+                head_id(&conn, &inst.template_name)?.ok_or_else(|| Error::NoTemplate(inst.template_name.clone()))?
+            }
             RefreshMode::Origin => inst.origin_template_id,
         };
         let template = query_template(&conn, target)?.expect("foreign key guarantees the template exists");
@@ -417,7 +422,8 @@ impl State {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let inst = query_instance(&tx, name)?.ok_or_else(|| Error::InstanceNotFound(name.to_owned()))?;
         refreshable(&inst)?;
-        let template = query_template(&tx, target)?.ok_or_else(|| Error::InvalidState(format!("template {target} not found")))?;
+        let template =
+            query_template(&tx, target)?.ok_or_else(|| Error::InvalidState(format!("template {target} not found")))?;
         if template.status != TemplateStatus::Ready {
             return Err(Error::InvalidState(format!("template {target} is {}", template.status.as_str())));
         }
@@ -442,7 +448,13 @@ impl State {
 
     /// Set `to` (and `error`) only if the status is currently one of `from`. Returns whether it
     /// changed.
-    pub fn transition(&self, name: &str, from: &[InstanceStatus], to: InstanceStatus, error: Option<&str>) -> Result<bool> {
+    pub fn transition(
+        &self,
+        name: &str,
+        from: &[InstanceStatus],
+        to: InstanceStatus,
+        error: Option<&str>,
+    ) -> Result<bool> {
         let conn = self.conn();
         let current = query_instance(&conn, name)?.ok_or_else(|| Error::InstanceNotFound(name.to_owned()))?.status;
         if !from.contains(&current) {
@@ -484,9 +496,8 @@ impl State {
     }
 
     pub fn set_expiry(&self, name: &str, expires_at: Option<i64>) -> Result<()> {
-        let changed = self
-            .conn()
-            .execute("UPDATE instances SET expires_at = ?2 WHERE name = ?1", params![name, expires_at])?;
+        let changed =
+            self.conn().execute("UPDATE instances SET expires_at = ?2 WHERE name = ?1", params![name, expires_at])?;
         expect_one(changed, name)
     }
 
@@ -589,8 +600,7 @@ fn uuid_col(r: &Row<'_>, idx: usize) -> rusqlite::Result<Uuid> {
 
 fn opt_uuid_col(r: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Uuid>> {
     let s: Option<String> = r.get(idx)?;
-    s.map(|s| Uuid::from_str(&s).map_err(|e| conversion_error(idx, format!("bad uuid {s:?}: {e}"))))
-        .transpose()
+    s.map(|s| Uuid::from_str(&s).map_err(|e| conversion_error(idx, format!("bad uuid {s:?}: {e}")))).transpose()
 }
 
 fn enum_col<T: Codec>(r: &Row<'_>, idx: usize) -> rusqlite::Result<T> {

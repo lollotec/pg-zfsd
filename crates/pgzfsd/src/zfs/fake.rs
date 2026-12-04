@@ -75,8 +75,9 @@ impl FakeZfs {
         std::fs::create_dir(&tmp)?;
 
         let meta: Meta = match std::fs::read(root.join("meta.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| Error::Zfs(format!("corrupt fake zfs metadata: {e}")))?,
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| Error::Zfs(format!("corrupt fake zfs metadata: {e}")))?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Meta::default(),
             Err(e) => return Err(e.into()),
         };
@@ -128,13 +129,8 @@ impl FakeZfs {
     /// `cp -a` into a fresh staging path, then rename into place.
     async fn copy_tree(&self, from: &Path, to: &Path) -> Result<()> {
         let staging = self.root.join("tmp").join(uuid::Uuid::new_v4().to_string());
-        let out = tokio::process::Command::new("cp")
-            .arg("-a")
-            .arg("--reflink=auto")
-            .arg(from)
-            .arg(&staging)
-            .output()
-            .await?;
+        let out =
+            tokio::process::Command::new("cp").arg("-a").arg("--reflink=auto").arg(from).arg(&staging).output().await?;
         if !out.status.success() {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(Error::Zfs(format!(
@@ -154,9 +150,9 @@ fn encode(name: &str) -> String {
 
 fn validate_dataset(name: &str) -> Result<()> {
     let ok = !name.is_empty()
-        && name.split('/').all(|c| {
-            !c.is_empty() && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "_-.:".contains(ch))
-        });
+        && name
+            .split('/')
+            .all(|c| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "_-.:".contains(ch)));
     if ok {
         Ok(())
     } else {
@@ -233,10 +229,8 @@ impl Zfs for FakeZfs {
         }
         check_new_dataset(&meta, target)?;
         self.copy_tree(&self.snap_dir(snapshot), &self.data_dir(target)).await?;
-        meta.datasets.insert(
-            target.to_owned(),
-            DatasetMeta { props: props.clone(), origin: Some(snapshot.to_owned()) },
-        );
+        meta.datasets
+            .insert(target.to_owned(), DatasetMeta { props: props.clone(), origin: Some(snapshot.to_owned()) });
         self.persist(&meta)
     }
 
@@ -245,8 +239,7 @@ impl Zfs for FakeZfs {
         if !meta.datasets.contains_key(dataset) {
             return Ok(());
         }
-        let datasets: Vec<String> =
-            meta.datasets.keys().filter(|d| in_tree(d, dataset)).cloned().collect();
+        let datasets: Vec<String> = meta.datasets.keys().filter(|d| in_tree(d, dataset)).cloned().collect();
         let snapshots: Vec<String> = meta
             .snapshots
             .iter()

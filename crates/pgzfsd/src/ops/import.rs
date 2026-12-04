@@ -45,10 +45,7 @@ pub struct ImportLog {
 
 impl ImportLog {
     fn line(&self, msg: &str) {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let written = OpenOptions::new()
             .create(true)
             .append(true)
@@ -294,7 +291,8 @@ impl<Z: Zfs + 'static> Daemon<Z> {
                 job.log.line(&format!("stopping the import server failed: {e}"));
             }
             job.log.append_file("server log", &cluster.layout.log_file());
-            let pg_ctl = runas::tail(&std::fs::read_to_string(cluster.layout.pg_ctl_log_file()).unwrap_or_default(), 20);
+            let pg_ctl =
+                runas::tail(&std::fs::read_to_string(cluster.layout.pg_ctl_log_file()).unwrap_or_default(), 20);
             if !pg_ctl.is_empty() {
                 job.log.line(&format!("pg_ctl: {pg_ctl}"));
             }

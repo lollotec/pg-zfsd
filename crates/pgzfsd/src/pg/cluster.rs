@@ -38,12 +38,24 @@ impl ClusterLayout {
     pub fn new(mountpoint: impl Into<PathBuf>) -> Self {
         Self { root: mountpoint.into() }
     }
-    pub fn pgdata(&self) -> PathBuf { self.root.join("pgdata") }
-    pub fn run_dir(&self) -> PathBuf { self.root.join("run") }
-    pub fn conf_dir(&self) -> PathBuf { self.root.join("conf") }
-    pub fn log_dir(&self) -> PathBuf { self.root.join("log") }
-    pub fn log_file(&self) -> PathBuf { self.log_dir().join("postgres.log") }
-    pub fn pg_ctl_log_file(&self) -> PathBuf { self.log_dir().join("pg_ctl.log") }
+    pub fn pgdata(&self) -> PathBuf {
+        self.root.join("pgdata")
+    }
+    pub fn run_dir(&self) -> PathBuf {
+        self.root.join("run")
+    }
+    pub fn conf_dir(&self) -> PathBuf {
+        self.root.join("conf")
+    }
+    pub fn log_dir(&self) -> PathBuf {
+        self.root.join("log")
+    }
+    pub fn log_file(&self) -> PathBuf {
+        self.log_dir().join("postgres.log")
+    }
+    pub fn pg_ctl_log_file(&self) -> PathBuf {
+        self.log_dir().join("pg_ctl.log")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,9 +221,7 @@ impl Cluster {
             .into_iter()
             .filter(|p| match &p.exe {
                 // Matches `postgres` and `postgres (deleted)` (binary replaced by an upgrade).
-                Some(exe) => exe
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().split(' ').next() == Some("postgres")),
+                Some(exe) => exe.file_name().is_some_and(|n| n.to_string_lossy().split(' ').next() == Some("postgres")),
                 None => true,
             })
             .map(|p| p.pid)
@@ -436,17 +446,9 @@ impl Cluster {
             return Ok(Vec::new());
         }
         if opts.allow_errors && stderr.contains("errors ignored on restore") {
-            return Ok(stderr
-                .lines()
-                .filter(|l| l.contains("error:"))
-                .map(str::to_owned)
-                .collect());
+            return Ok(stderr.lines().filter(|l| l.contains("error:")).map(str::to_owned).collect());
         }
-        Err(Error::Postgres(format!(
-            "pg_restore failed ({}): {}",
-            out.status,
-            runas::tail(&stderr, 20)
-        )))
+        Err(Error::Postgres(format!("pg_restore failed ({}): {}", out.status, runas::tail(&stderr, 20))))
     }
 
     /// Last `n` lines of the server log, then pg_ctl's own log; for error messages.
@@ -501,11 +503,8 @@ mod tests {
         assert_eq!(c.running_pid().unwrap(), None);
 
         // Right directory, but the live process (this test) has a different cwd.
-        std::fs::write(
-            pgdata.join("postmaster.pid"),
-            format!("{}\n{}\n", std::process::id(), pgdata.display()),
-        )
-        .unwrap();
+        std::fs::write(pgdata.join("postmaster.pid"), format!("{}\n{}\n", std::process::id(), pgdata.display()))
+            .unwrap();
         assert_eq!(c.running_pid().unwrap(), None);
 
         // Right directory, dead pid.

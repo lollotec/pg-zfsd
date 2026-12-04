@@ -56,9 +56,7 @@ pub fn socket_path(socket_dir: &Path, port: u16) -> PathBuf {
 
 /// Startup check: the longest possible instance socket path must fit in `sun_path`.
 pub fn check_socket_path_fits(instances_mountpoint: &Path) -> Result<()> {
-    let longest = instances_mountpoint
-        .join("x".repeat(MAX_NAME_LEN))
-        .join("run");
+    let longest = instances_mountpoint.join("x".repeat(MAX_NAME_LEN)).join("run");
     let path = socket_path(&longest, u16::MAX);
     let len = path.as_os_str().len();
     if len > MAX_SOCKET_PATH {
@@ -137,19 +135,10 @@ mod tests {
 
         assert!(resolve_import_path(&root, Path::new("ok.dump")).is_ok());
         assert!(matches!(resolve_import_path(&root, Path::new("missing.dump")), Err(Error::DumpRejected(_))));
-        assert!(matches!(
-            resolve_import_path(&root, Path::new("../secret")),
-            Err(Error::ImportPathOutsideRoot(_))
-        ));
+        assert!(matches!(resolve_import_path(&root, Path::new("../secret")), Err(Error::ImportPathOutsideRoot(_))));
         #[cfg(unix)]
-        assert!(matches!(
-            resolve_import_path(&root, Path::new("link")),
-            Err(Error::ImportPathOutsideRoot(_))
-        ));
-        assert!(matches!(
-            resolve_import_path(&root, &base.join("secret")),
-            Err(Error::ImportPathOutsideRoot(_))
-        ));
+        assert!(matches!(resolve_import_path(&root, Path::new("link")), Err(Error::ImportPathOutsideRoot(_))));
+        assert!(matches!(resolve_import_path(&root, &base.join("secret")), Err(Error::ImportPathOutsideRoot(_))));
 
         std::fs::remove_dir_all(&base).unwrap();
     }

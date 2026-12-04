@@ -85,7 +85,8 @@ impl<Z: Zfs> Daemon<Z> {
             };
             // Re-read under the lock: it may have changed since the listing.
             let Some(inst) = self.state.instance(&inst.name)?.filter(supervised) else { continue };
-            let listed = listing.as_ref().map(|l| OwnDataset::of(&inst, l.get(&self.instance_dataset(&inst.name)).cloned()));
+            let listed =
+                listing.as_ref().map(|l| OwnDataset::of(&inst, l.get(&self.instance_dataset(&inst.name)).cloned()));
             if let Err(e) = self.check_one(&inst, listed, &mut report).await {
                 tracing::warn!(instance = %inst.name, error = %e, "health check failed");
             }
@@ -94,7 +95,12 @@ impl<Z: Zfs> Daemon<Z> {
     }
 
     /// `listed` is the instance's entry in this pass's listing, if there is one.
-    async fn check_one(&self, inst: &InstanceRecord, listed: Option<OwnDataset>, report: &mut HealthReport) -> Result<()> {
+    async fn check_one(
+        &self,
+        inst: &InstanceRecord,
+        listed: Option<OwnDataset>,
+        report: &mut HealthReport,
+    ) -> Result<()> {
         let name = &inst.name;
         let own = match listed {
             Some(own @ OwnDataset::Present { mountpoint: Some(_), mounted: true }) => own,

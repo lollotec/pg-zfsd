@@ -106,18 +106,10 @@ pub fn eligible(
 
     let mut out = BTreeSet::new();
     for name in names {
-        let mut previous: Vec<&TemplateRow> = templates
-            .iter()
-            .filter(|t| t.name == name && t.ready && !heads.contains(&t.id))
-            .collect();
+        let mut previous: Vec<&TemplateRow> =
+            templates.iter().filter(|t| t.name == name && t.ready && !heads.contains(&t.id)).collect();
         previous.sort_by_key(|t| std::cmp::Reverse(t.created_at));
-        out.extend(
-            previous
-                .into_iter()
-                .skip(keep_previous)
-                .map(|t| t.id)
-                .filter(|id| !referenced.contains(id)),
-        );
+        out.extend(previous.into_iter().skip(keep_previous).map(|t| t.id).filter(|id| !referenced.contains(id)));
     }
     out
 }

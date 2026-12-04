@@ -56,9 +56,7 @@ impl OsUser {
 /// whatever the exit status; see [`run`] for the checked variant.
 pub async fn run_raw(mut cmd: Command, what: &str, timeout: Duration) -> Result<Output> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = cmd
-        .spawn()
-        .map_err(|e| Error::Postgres(format!("spawning {what}: {e}")))?;
+    let child = cmd.spawn().map_err(|e| Error::Postgres(format!("spawning {what}: {e}")))?;
     // On timeout the future (and the child it owns) is dropped; kill_on_drop kills the child.
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(out) => Ok(out?),

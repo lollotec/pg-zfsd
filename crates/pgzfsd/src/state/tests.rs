@@ -40,7 +40,9 @@ fn every_enum_variant_round_trips_through_check_constraints() {
     s.create_instance(&new_instance("a", "app"), &limits()).unwrap();
 
     for &status in TemplateStatus::ALL {
-        s.conn().execute("UPDATE templates SET status = ?2 WHERE id = ?1", params![t.to_string(), status.as_str()]).unwrap();
+        s.conn()
+            .execute("UPDATE templates SET status = ?2 WHERE id = ?1", params![t.to_string(), status.as_str()])
+            .unwrap();
         assert_eq!(s.template(t).unwrap().unwrap().status, status);
     }
     for &status in InstanceStatus::ALL {
@@ -91,10 +93,7 @@ fn foreign_keys_are_enforced() {
     s.create_instance(&new_instance("a", "app"), &limits()).unwrap();
     // Referenced by an instance (and a head): refused.
     assert!(s.delete_template(t).is_err());
-    assert!(s
-        .conn()
-        .execute("UPDATE instances SET template_id = ?1", [Uuid::new_v4().to_string()])
-        .is_err());
+    assert!(s.conn().execute("UPDATE instances SET template_id = ?1", [Uuid::new_v4().to_string()]).is_err());
 }
 
 #[test]
@@ -145,24 +144,15 @@ fn failed_import_does_not_become_head() {
 #[test]
 fn create_instance_checks_and_allocates() {
     let s = State::open_in_memory().unwrap();
-    assert!(matches!(
-        s.create_instance(&new_instance("a", "app"), &limits()),
-        Err(Error::NoTemplate(_))
-    ));
+    assert!(matches!(s.create_instance(&new_instance("a", "app"), &limits()), Err(Error::NoTemplate(_))));
     let t = import(&s, "app", 1);
 
     let a = s.create_instance(&new_instance("a", "app"), &limits()).unwrap();
     assert_eq!((a.port, a.status, a.template_id, a.origin_template_id), (6000, InstanceStatus::Provisioning, t, t));
     assert_eq!(s.create_instance(&new_instance("b", "app"), &limits()).unwrap().port, 6001);
-    assert!(matches!(
-        s.create_instance(&new_instance("a", "app"), &limits()),
-        Err(Error::InstanceExists(_))
-    ));
+    assert!(matches!(s.create_instance(&new_instance("a", "app"), &limits()), Err(Error::InstanceExists(_))));
     s.create_instance(&new_instance("c", "app"), &limits()).unwrap();
-    assert!(matches!(
-        s.create_instance(&new_instance("d", "app"), &limits()),
-        Err(Error::PortsExhausted)
-    ));
+    assert!(matches!(s.create_instance(&new_instance("d", "app"), &limits()), Err(Error::PortsExhausted)));
 
     // Deleting frees the port.
     assert!(s.delete_instance("a").unwrap());
@@ -255,9 +245,7 @@ fn gc_candidates_respect_heads_refs_and_pending() {
     assert_eq!(s.gc_candidates(1).unwrap(), BTreeSet::from([v2]));
 
     // A refresh in flight to v2 pins it (DESIGN.md §4 Template GC).
-    s.conn()
-        .execute("UPDATE instances SET pending_source = ?1", [v2.to_string()])
-        .unwrap();
+    s.conn().execute("UPDATE instances SET pending_source = ?1", [v2.to_string()]).unwrap();
     assert_eq!(s.gc_candidates(0).unwrap(), BTreeSet::from([v3]));
 
     // GC intent, then deletion; the template's import job goes with it. The intent re-checks

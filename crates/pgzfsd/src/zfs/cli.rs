@@ -47,7 +47,18 @@ pub const LIST_PROPS: [&str; 5] = ["mounted", "mountpoint", props::KIND, props::
 
 /// One `zfs get` for every filesystem at or below `root`: `name property value source` rows.
 pub fn list_args(root: &str) -> Vec<String> {
-    strings(&["get", "-H", "-p", "-r", "-t", "filesystem", "-o", "name,property,value,source", &LIST_PROPS.join(","), root])
+    strings(&[
+        "get",
+        "-H",
+        "-p",
+        "-r",
+        "-t",
+        "filesystem",
+        "-o",
+        "name,property,value,source",
+        &LIST_PROPS.join(","),
+        root,
+    ])
 }
 
 pub fn create_args(dataset: &str, props: &BTreeMap<String, String>, clone_of: Option<&str>) -> Vec<String> {
@@ -84,7 +95,12 @@ pub fn parse_list(output: &str) -> Result<Vec<DatasetInfo>> {
         };
         let (value, source) = rest.rsplit_once('\t').ok_or_else(bad)?;
         if out.last().is_none_or(|d| d.name != name) {
-            out.push(DatasetInfo { name: name.to_owned(), mounted: false, mountpoint: None, user_props: BTreeMap::new() });
+            out.push(DatasetInfo {
+                name: name.to_owned(),
+                mounted: false,
+                mountpoint: None,
+                user_props: BTreeMap::new(),
+            });
         }
         let ds = out.last_mut().expect("just pushed");
         match prop {
@@ -292,11 +308,10 @@ mod tests {
                    tank/pgzfsd/instances/ci-1/x\tpgzfsd:kind\tinstance\tinherited from tank/pgzfsd/instances/ci-1\n\
                    tank/pgzfsd/instances/ci-1/x\tpgzfsd:id\t7f1c\tinherited from tank/pgzfsd/instances/ci-1\n";
         let ds = parse_list(out).unwrap();
-        assert_eq!(ds.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), [
-            "tank/pgzfsd",
-            "tank/pgzfsd/instances/ci-1",
-            "tank/pgzfsd/instances/ci-1/x"
-        ]);
+        assert_eq!(
+            ds.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            ["tank/pgzfsd", "tank/pgzfsd/instances/ci-1", "tank/pgzfsd/instances/ci-1/x"]
+        );
         assert!(ds[0].user_props.is_empty() && ds[0].mounted);
         assert_eq!(ds[1].user_props[props::KIND], "instance");
         assert_eq!(ds[1].user_props[props::ID], "7f1c");
@@ -352,12 +367,35 @@ mod tests {
 
     /// A stand-in `zfs` executable: appends its arguments (and `LC_ALL`) to `calls`, then runs
     /// `body`.
+    ///
+    /// Each call writes a new file. Running a file just written can fail with ETXTBSY ("Text
+    /// file busy") while a process forked meanwhile by another test thread still holds the write
+    /// descriptor, so the stub is run once (a probe that logs nothing) until that clears.
     fn stub(dir: &std::path::Path, body: &str) -> CliZfs {
-        let path = dir.join("zfs");
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = dir.join(format!("zfs-{}", N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
         let calls = dir.join("calls");
-        std::fs::write(&path, format!("#!/bin/sh\necho \"LC_ALL=$LC_ALL $*\" >> {}\n{body}\n", calls.display())).unwrap();
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = __probe ] && exit 0\necho \"LC_ALL=$LC_ALL $*\" >> {}\n{body}\n",
+            calls.display()
+        );
+        std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        CliZfs { zfs_bin: path, timeout: Duration::from_secs(5), busy_retries: 2, busy_delay: Duration::from_millis(10) }
+        for attempt in 0.. {
+            match std::process::Command::new(&path).arg("__probe").status() {
+                Ok(_) => break,
+                Err(e) if e.raw_os_error() == Some(nix::libc::ETXTBSY) && attempt < 100 => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => panic!("running stub {}: {e}", path.display()),
+            }
+        }
+        CliZfs {
+            zfs_bin: path,
+            timeout: Duration::from_secs(5),
+            busy_retries: 2,
+            busy_delay: Duration::from_millis(10),
+        }
     }
 
     fn calls(dir: &std::path::Path) -> Vec<String> {
@@ -367,7 +405,10 @@ mod tests {
     #[tokio::test]
     async fn runs_zfs_and_maps_failures() {
         let dir = tempfile::tempdir().unwrap();
-        let zfs = stub(dir.path(), "for a; do last=$a; done; echo \"cannot open '$last': dataset does not exist\" >&2; exit 1");
+        let zfs = stub(
+            dir.path(),
+            "for a; do last=$a; done; echo \"cannot open '$last': dataset does not exist\" >&2; exit 1",
+        );
         assert!(matches!(zfs.mountpoint("tank/nope").await, Err(Error::DatasetNotFound(d)) if d == "tank/nope"));
         assert!(matches!(zfs.list("tank/nope").await, Err(Error::DatasetNotFound(_))));
         // Destroying what does not exist is done.

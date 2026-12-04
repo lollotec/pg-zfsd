@@ -62,9 +62,8 @@ pub async fn require_token(State(tokens): State<Tokens>, req: Request, next: Nex
     match token {
         Some(t) if tokens.accepts(t) => next.run(req).await,
         _ => {
-            let mut resp =
-                error_response(StatusCode::UNAUTHORIZED, "unauthorized", "a valid bearer token is required")
-                    .into_response();
+            let mut resp = error_response(StatusCode::UNAUTHORIZED, "unauthorized", "a valid bearer token is required")
+                .into_response();
             resp.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
             resp
         }

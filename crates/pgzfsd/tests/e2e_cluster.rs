@@ -85,9 +85,8 @@ async fn stop_escalates_to_kill() {
     let pid = c.running_pid().unwrap().unwrap();
 
     let busy = c.connect(5432, "postgres").await.unwrap();
-    let query = tokio::spawn(async move {
-        busy.query_one("SELECT count(*) FROM generate_series(1, 100000000000)", &[]).await
-    });
+    let query =
+        tokio::spawn(async move { busy.query_one("SELECT count(*) FROM generate_series(1, 100000000000)", &[]).await });
     // Wait for the backend to be running the query.
     let watcher = c.connect(5432, "postgres").await.unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -172,8 +171,11 @@ async fn restore_round_trip() {
     src.user.chown(&dumps).unwrap();
     let dump = dumps.join("shop.dump");
     let mut cmd = src.user.command(src.bins.tool("pg_dump"), root.path());
-    cmd.arg("--host").arg(src.layout.run_dir()).args(["--port=5432", "--username=postgres", "-Fc", "-f"])
-        .arg(&dump).arg("shop");
+    cmd.arg("--host")
+        .arg(src.layout.run_dir())
+        .args(["--port=5432", "--username=postgres", "-Fc", "-f"])
+        .arg(&dump)
+        .arg("shop");
     pgzfsd::pg::runas::run(cmd, "pg_dump", TIMEOUT).await.unwrap();
     stop(&src).await;
 
@@ -206,7 +208,10 @@ async fn restore_round_trip() {
     assert_eq!(dst.restore(&dump, &opts).await.unwrap(), Vec::<String>::new());
     let app = dst.connect(5432, "app").await.unwrap();
     let row = app
-        .query_one("SELECT count(*), (SELECT tableowner::text FROM pg_tables WHERE tablename = 'items') FROM items", &[])
+        .query_one(
+            "SELECT count(*), (SELECT tableowner::text FROM pg_tables WHERE tablename = 'items') FROM items",
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!((row.get::<_, i64>(0), row.get::<_, String>(1)), (500, "app".to_owned()));
@@ -262,7 +267,11 @@ async fn fake_zfs_clones_are_isolated_clusters() {
     for (name, port) in [("a", 6001u16), ("b", 6002u16)] {
         let ds = format!("tank/p/i/{name}");
         zfs.clone_snapshot("tank/p/t/v1@ready", &ds, &BTreeMap::new()).await.unwrap();
-        let c = pgzfsd::pg::cluster::Cluster::new(bins(), pg_user(), ClusterLayout::new(zfs.mountpoint(&ds).await.unwrap()));
+        let c = pgzfsd::pg::cluster::Cluster::new(
+            bins(),
+            pg_user(),
+            ClusterLayout::new(zfs.mountpoint(&ds).await.unwrap()),
+        );
         prepare(&c);
         c.start(&socket_only(&c, port), TIMEOUT).await.unwrap();
         clones.push((StopOnDrop(c.clone()), c, port, name));
@@ -273,13 +282,8 @@ async fn fake_zfs_clones_are_isolated_clusters() {
     }
     for (_, c, port, name) in &clones {
         let client = c.connect(*port, "postgres").await.unwrap();
-        let rows: Vec<String> = client
-            .query("SELECT v FROM marker ORDER BY v", &[])
-            .await
-            .unwrap()
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
+        let rows: Vec<String> =
+            client.query("SELECT v FROM marker ORDER BY v", &[]).await.unwrap().iter().map(|r| r.get(0)).collect();
         let mut expected = vec!["template".to_owned(), name.to_string()];
         expected.sort();
         assert_eq!(rows, expected);

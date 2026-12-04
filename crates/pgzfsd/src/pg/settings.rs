@@ -66,11 +66,7 @@ pub fn import_settings(socket_dir: &Path, conf_dir: &Path) -> BTreeMap<String, S
 /// Render settings into one `pg_ctl -o` argument: `-c 'k=v' -c 'k=v' ...`.
 /// Values are single-quoted for pg_ctl's shell-like option splitting.
 pub fn to_pg_ctl_options(settings: &BTreeMap<String, String>) -> String {
-    settings
-        .iter()
-        .map(|(k, v)| format!("-c {k}='{}'", v.replace('\'', "'\\''")))
-        .collect::<Vec<_>>()
-        .join(" ")
+    settings.iter().map(|(k, v)| format!("-c {k}='{}'", v.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

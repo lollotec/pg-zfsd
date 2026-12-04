@@ -29,7 +29,10 @@ async fn import_provision_destroy_lifecycle() {
     let job = d.state.import_job(started.job_id).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Succeeded);
     let job_log = std::fs::read_to_string(&job.log_path).unwrap();
-    assert!(job_log.contains("template published") && job_log.contains("creating extensions {\"pgcrypto\"}"), "{job_log}");
+    assert!(
+        job_log.contains("template published") && job_log.contains("creating extensions {\"pgcrypto\"}"),
+        "{job_log}"
+    );
     assert_eq!(d.zfs.prop(&t.dataset, "readonly").await.as_deref(), Some("on"));
     let template_mp = d.zfs.mountpoint(&t.dataset).await.unwrap();
     assert!(!template_mp.join("log/postgres.log").exists(), "import server log left in the template");
@@ -50,7 +53,8 @@ async fn import_provision_destroy_lifecycle() {
     // The password was stored as a SCRAM verifier, and only the right one works.
     let a_cluster = d.cluster_at(&d.zfs.mountpoint(&d.instance_dataset(&a.instance.name)).await.unwrap());
     let su = a_cluster.connect(a.instance.port, "postgres").await.unwrap();
-    let stored: String = su.query_one("SELECT rolpassword FROM pg_authid WHERE rolname = 'app'", &[]).await.unwrap().get(0);
+    let stored: String =
+        su.query_one("SELECT rolpassword FROM pg_authid WHERE rolname = 'app'", &[]).await.unwrap().get(0);
     assert!(stored.starts_with("SCRAM-SHA-256$"), "{stored}");
     let wrong = a.database_url.replace(&a.instance.password, "wrong");
     assert!(connect(&wrong).await.is_err());
@@ -94,7 +98,8 @@ async fn import_failures_leave_nothing_behind() {
     let env = Env::new(16200, &format!(r#"post_restore_sql = ["{}"]"#, hook.display()), "").await;
     let d = env.d();
     env.make_dump("ok.dump", SHOP_V2).await;
-    env.make_dump("ext.dump", "CREATE EXTENSION pgcrypto; CREATE TABLE t (h bytea DEFAULT digest('x','sha256'));").await;
+    env.make_dump("ext.dump", "CREATE EXTENSION pgcrypto; CREATE TABLE t (h bytea DEFAULT digest('x','sha256'));")
+        .await;
     std::fs::write(env.imports().join("garbage.dump"), b"PGDMP not really a dump").unwrap();
     std::fs::write(env.root.path().join("outside.dump"), b"").unwrap();
 
@@ -143,7 +148,10 @@ async fn provision_failures_ports_and_concurrency() {
     assert!(matches!(d.provision(&req(None)).await, Err(Error::NoTemplate(_))));
     env.make_dump("v2.dump", SHOP_V2).await;
     env.import("app", "v2.dump").await.unwrap();
-    assert!(matches!(d.provision(&CreateInstanceRequest { template: Some("nope".into()), ..req(None) }).await, Err(Error::NoTemplate(_))));
+    assert!(matches!(
+        d.provision(&CreateInstanceRequest { template: Some("nope".into()), ..req(None) }).await,
+        Err(Error::NoTemplate(_))
+    ));
     assert!(matches!(d.provision(&req(Some("Bad_Name"))).await, Err(Error::InvalidName(_))));
 
     // A port taken by another program is skipped.
@@ -206,8 +214,13 @@ async fn failed_start_leaves_nothing_behind() {
 /// schema: the schema is restored first, owned by the app role, and the extension lands in it.
 #[tokio::test(flavor = "multi_thread")]
 async fn directory_dump_with_extension_in_its_own_schema() {
-    let env = Env::new(16500, r#"template_extensions = ["pgcrypto"]
-import_jobs = 3"#, "").await;
+    let env = Env::new(
+        16500,
+        r#"template_extensions = ["pgcrypto"]
+import_jobs = 3"#,
+        "",
+    )
+    .await;
     let d = env.d();
     env.make_dump_as(
         "shopdir",
@@ -241,7 +254,8 @@ import_jobs = 3"#, "").await;
     assert_eq!(row.get::<_, String>(1), "app");
     assert_eq!(row.get::<_, String>(2), "ext");
     assert_eq!(row.get::<_, String>(3), "the shop");
-    let len: i32 = c.query_one("INSERT INTO shop.items (id) VALUES (101) RETURNING length(h)", &[]).await.unwrap().get(0);
+    let len: i32 =
+        c.query_one("INSERT INTO shop.items (id) VALUES (101) RETURNING length(h)", &[]).await.unwrap().get(0);
     assert_eq!(len, 32);
     drop(c);
     d.destroy("x").await.unwrap();
@@ -317,7 +331,8 @@ async fn dump_with_statistics() {
     let a = d.provision(&req(Some("a"))).await.unwrap();
     let client = connect(&a.database_url).await.unwrap();
     assert_eq!(count_items(&client).await, 7);
-    let tuples: f32 = client.query_one("SELECT reltuples FROM pg_class WHERE relname = 'items'", &[]).await.unwrap().get(0);
+    let tuples: f32 =
+        client.query_one("SELECT reltuples FROM pg_class WHERE relname = 'items'", &[]).await.unwrap().get(0);
     assert_eq!(tuples, 7.0);
     d.destroy("a").await.unwrap();
     env.assert_no_servers();

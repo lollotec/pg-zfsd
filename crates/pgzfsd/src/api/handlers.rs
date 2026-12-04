@@ -29,7 +29,9 @@ fn bad_request(msg: String) -> ApiErr {
 fn body<T>(json: Result<Json<T>, JsonRejection>) -> Res<T> {
     json.map(|Json(t)| t).map_err(|e| match e.status() {
         StatusCode::PAYLOAD_TOO_LARGE => ApiErr(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", e.body_text()),
-        StatusCode::UNSUPPORTED_MEDIA_TYPE => ApiErr(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", e.body_text()),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+            ApiErr(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", e.body_text())
+        }
         _ => bad_request(e.body_text()),
     })
 }

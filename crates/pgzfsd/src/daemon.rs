@@ -206,9 +206,6 @@ impl<Z: Zfs> Daemon<Z> {
     pub fn database_url(&self, inst: &InstanceRecord) -> String {
         let host = &self.cfg.advertise_host;
         let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.clone() };
-        format!(
-            "postgres://{}:{}@{host}:{}/{}",
-            self.cfg.app_role, inst.password, inst.port, self.cfg.app_database
-        )
+        format!("postgres://{}:{}@{host}:{}/{}", self.cfg.app_role, inst.password, inst.port, self.cfg.app_database)
     }
 }

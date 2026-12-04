@@ -122,7 +122,8 @@ async fn lifecycle_through_the_cli() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(cli_err(sock, &["job", &uuid::Uuid::new_v4().to_string()]).await.contains("job_not_found"));
-    let templates: Vec<Template> = serde_json::from_str(&cli(sock, &["--json", "templates", "app"]).await.unwrap()).unwrap();
+    let templates: Vec<Template> =
+        serde_json::from_str(&cli(sock, &["--json", "templates", "app"]).await.unwrap()).unwrap();
     assert_eq!(templates.len(), 2);
     assert_eq!(templates.iter().filter(|t| t.is_head).count(), 1);
     assert_eq!(templates.iter().map(|t| t.instance_refs).sum::<u32>(), 1);
@@ -290,7 +291,8 @@ unix_group = "postgres"
     let ready = || async {
         let mut buf = [0u8; 64];
         loop {
-            let n = tokio::time::timeout(Duration::from_secs(60), notify.recv(&mut buf)).await.expect("READY=1").unwrap();
+            let n =
+                tokio::time::timeout(Duration::from_secs(60), notify.recv(&mut buf)).await.expect("READY=1").unwrap();
             if &buf[..n] == b"READY=1" {
                 return;
             }

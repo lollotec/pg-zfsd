@@ -107,7 +107,10 @@ async fn refresh_validation_and_failure_recovery() {
     let major = pg_major();
     env.tamper(&format!("UPDATE templates SET pg_major = {} WHERE id = '{v2}'", major - 1));
     let err = d.refresh("a", RefreshMode::Latest).await.unwrap_err();
-    assert!(matches!(err, Error::PgMajorMismatch { template, binaries } if template == major - 1 && binaries == major), "{err}");
+    assert!(
+        matches!(err, Error::PgMajorMismatch { template, binaries } if template == major - 1 && binaries == major),
+        "{err}"
+    );
     let row = d.state.instance("a").unwrap().unwrap();
     assert_eq!((row.status, row.pending_source, row.template_id), (InstanceStatus::Ready, None, v1));
     assert_eq!(count_items(&client).await, 8, "instance untouched");
@@ -371,7 +374,10 @@ async fn orphan_policy_destroy() {
     d.zfs.create(&stray, &tags("template", &stray_id.to_string())).await.unwrap();
     d.zfs.snapshot(&format!("{stray}@ready")).await.unwrap();
     let ghost = d.instance_dataset("ghost");
-    d.zfs.clone_snapshot(&format!("{stray}@ready"), &ghost, &tags("instance", &Uuid::new_v4().to_string())).await.unwrap();
+    d.zfs
+        .clone_snapshot(&format!("{stray}@ready"), &ghost, &tags("instance", &Uuid::new_v4().to_string()))
+        .await
+        .unwrap();
     let manual = d.instance_dataset("manual");
     d.zfs.create(&manual, &BTreeMap::new()).await.unwrap();
 
@@ -399,12 +405,8 @@ async fn orphan_policy_destroy() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn supervisor_restarts_with_backoff_then_gives_up() {
-    let env = Env::new(
-        17400,
-        "restart_backoff_base_ms = 300\nmax_restart_attempts = 2\nrestart_stable_secs = 2",
-        "",
-    )
-    .await;
+    let env =
+        Env::new(17400, "restart_backoff_base_ms = 300\nmax_restart_attempts = 2\nrestart_stable_secs = 2", "").await;
     let d = env.d();
     env.make_dump("seven.dump", SHOP_V2).await;
     env.import("app", "seven.dump").await.unwrap();
@@ -454,7 +456,8 @@ async fn supervisor_restarts_with_backoff_then_gives_up() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn background_loops_reap_and_restart() {
-    let env = Env::new(17500, "health_interval_secs = 1\nreap_interval_secs = 1\nrestart_backoff_base_ms = 100", "").await;
+    let env =
+        Env::new(17500, "health_interval_secs = 1\nreap_interval_secs = 1\nrestart_backoff_base_ms = 100", "").await;
     let d = env.d();
     env.make_dump("seven.dump", SHOP_V2).await;
     env.import("app", "seven.dump").await.unwrap();

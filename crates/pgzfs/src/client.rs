@@ -18,7 +18,10 @@ use uuid::Uuid;
 pub enum Endpoint {
     Unix(PathBuf),
     /// `host:port`, with the bearer token the TCP listener requires.
-    Tcp { authority: String, token: Option<String> },
+    Tcp {
+        authority: String,
+        token: Option<String>,
+    },
 }
 
 impl Endpoint {
@@ -121,12 +124,18 @@ impl Client {
         self.request(Method::DELETE, &format!("/v1/instances/{}", seg(name)), None).await.map(drop)
     }
 
-    async fn call<B: Serialize + ?Sized, T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<&B>) -> Result<T> {
+    async fn call<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<T> {
         let body = body
             .map(|b| serde_json::to_vec(b).map_err(|e| ClientError::Transport(format!("encoding request: {e}"))))
             .transpose()?;
         let bytes = self.request(method, path, body).await?;
-        serde_json::from_slice(&bytes).map_err(|e| ClientError::Decode(format!("{e}: {}", String::from_utf8_lossy(&bytes))))
+        serde_json::from_slice(&bytes)
+            .map_err(|e| ClientError::Decode(format!("{e}: {}", String::from_utf8_lossy(&bytes))))
     }
 
     /// One request on a fresh connection; the body of a 2xx response, or the API error.
@@ -158,12 +167,7 @@ impl Client {
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         let resp = sender.send_request(req).await.map_err(|e| ClientError::Transport(e.to_string()))?;
         let status = resp.status();
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| ClientError::Transport(e.to_string()))?
-            .to_bytes();
+        let bytes = resp.into_body().collect().await.map_err(|e| ClientError::Transport(e.to_string()))?.to_bytes();
         if status.is_success() {
             return Ok(bytes);
         }

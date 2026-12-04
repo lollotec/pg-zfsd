@@ -275,34 +275,73 @@ mod defaults {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    pub fn state_dir() -> PathBuf { "/var/lib/pgzfsd".into() }
-    pub fn os_user() -> String { "postgres".into() }
-    pub fn instance_listen_addresses() -> String { "*".into() }
-    pub fn hba_allowed_cidrs() -> Vec<String> { vec!["127.0.0.1/32".into(), "::1/128".into()] }
-    pub fn app_role() -> String { "app".into() }
-    pub fn app_database() -> String { "app".into() }
-    pub fn template_encoding() -> String { "UTF8".into() }
-    pub fn template_locale() -> String { "C.UTF-8".into() }
-    pub fn max_instances() -> usize { 50 }
-    pub fn import_jobs() -> u32 { 4 }
-    pub fn import_timeout_secs() -> u64 { 6 * 3600 }
-    pub fn max_concurrent_provisions() -> usize { 4 }
-    pub fn pg_start_timeout_secs() -> u64 { 120 }
-    pub fn pg_stop_timeout_secs() -> u64 { 30 }
+    pub fn state_dir() -> PathBuf {
+        "/var/lib/pgzfsd".into()
+    }
+    pub fn os_user() -> String {
+        "postgres".into()
+    }
+    pub fn instance_listen_addresses() -> String {
+        "*".into()
+    }
+    pub fn hba_allowed_cidrs() -> Vec<String> {
+        vec!["127.0.0.1/32".into(), "::1/128".into()]
+    }
+    pub fn app_role() -> String {
+        "app".into()
+    }
+    pub fn app_database() -> String {
+        "app".into()
+    }
+    pub fn template_encoding() -> String {
+        "UTF8".into()
+    }
+    pub fn template_locale() -> String {
+        "C.UTF-8".into()
+    }
+    pub fn max_instances() -> usize {
+        50
+    }
+    pub fn import_jobs() -> u32 {
+        4
+    }
+    pub fn import_timeout_secs() -> u64 {
+        6 * 3600
+    }
+    pub fn max_concurrent_provisions() -> usize {
+        4
+    }
+    pub fn pg_start_timeout_secs() -> u64 {
+        120
+    }
+    pub fn pg_stop_timeout_secs() -> u64 {
+        30
+    }
 
     pub fn pool_root_props() -> BTreeMap<String, String> {
-        [("compression", "lz4"), ("atime", "off")]
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect()
+        [("compression", "lz4"), ("atime", "off")].into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
     }
-    pub fn max_restart_attempts() -> u32 { 5 }
-    pub fn restart_backoff_base_ms() -> u64 { 1000 }
-    pub fn restart_stable_secs() -> u64 { 600 }
-    pub fn health_interval_secs() -> u64 { 10 }
-    pub fn reap_interval_secs() -> u64 { 60 }
-    pub fn keep_previous() -> usize { 1 }
-    pub fn unix_socket() -> PathBuf { "/run/pgzfsd/api.sock".into() }
+    pub fn max_restart_attempts() -> u32 {
+        5
+    }
+    pub fn restart_backoff_base_ms() -> u64 {
+        1000
+    }
+    pub fn restart_stable_secs() -> u64 {
+        600
+    }
+    pub fn health_interval_secs() -> u64 {
+        10
+    }
+    pub fn reap_interval_secs() -> u64 {
+        60
+    }
+    pub fn keep_previous() -> usize {
+        1
+    }
+    pub fn unix_socket() -> PathBuf {
+        "/run/pgzfsd/api.sock".into()
+    }
 
     /// Ephemeral profile: fast, NOT crash-safe. Instances are disposable and refreshable.
     pub fn instance_profile() -> BTreeMap<String, String> {
@@ -342,7 +381,9 @@ mod tests {
         let example = include_str!("../../../packaging/config.example.toml");
         let looks_like_setting = |rest: &str| {
             (rest.starts_with('[') && rest.ends_with(']'))
-                || rest.split_once(" = ").is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                || rest.split_once(" = ").is_some_and(|(k, _)| {
+                    !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                })
         };
         let uncommented: Vec<&str> = example
             .lines()

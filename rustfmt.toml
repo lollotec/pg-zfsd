@@ -1,0 +1,3 @@
+# Matches the code base: long lines, and fewer vertical layouts for short items.
+max_width = 120
+use_small_heuristics = "Max"

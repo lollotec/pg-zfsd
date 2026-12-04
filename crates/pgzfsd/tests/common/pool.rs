@@ -96,7 +96,8 @@ impl Drop for TestPool {
         let parent = real_parent().expect("set when created");
         assert!(self.pool_root.starts_with(&format!("{parent}/t")), "not a test dataset: {}", self.pool_root);
         for attempt in 0..10 {
-            let out = std::process::Command::new("zfs").args(["destroy", "-r", &self.pool_root]).env("LC_ALL", "C").output();
+            let out =
+                std::process::Command::new("zfs").args(["destroy", "-r", &self.pool_root]).env("LC_ALL", "C").output();
             match out {
                 Ok(o) if o.status.success() => return,
                 Ok(o) if attempt == 9 => {
