@@ -43,9 +43,10 @@ jobs:
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
       - name: Tests
+        id: tests
         run: cargo test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Annotate results
-        if: always()
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: scripts/ci-annotate-tests.sh "unit tests" "$RUNNER_TEMP/test.log"
 
   e2e:
@@ -63,10 +64,11 @@ jobs:
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
       - name: End-to-end tests (as root)
+        id: tests
         run: |
           sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
             PGZFSD_TEST_PG_MAJOR=${{ matrix.pg }} \
             cargo test --workspace --features pgzfsd/e2e --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Annotate results
-        if: always()
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: scripts/ci-annotate-tests.sh "e2e (PostgreSQL ${{ matrix.pg }})" "$RUNNER_TEMP/test.log"

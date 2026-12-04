@@ -66,16 +66,18 @@ jobs:
             sudo modprobe zfs
           fi
           test -e /dev/zfs
-          zfs version
+          sudo zfs version
 
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
 
       - name: Real-ZFS tests
+        id: tests
         run: |
           sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
             PGZFSD_TEST_PG_MAJOR=${{ matrix.pg }} scripts/zfs-integration.sh 2>&1 | tee "$RUNNER_TEMP/test.log"
 
       - name: Annotate results
-        if: always()
+        # Only when the tests ran (an earlier failing step speaks for itself).
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: scripts/ci-annotate-tests.sh "real ZFS (PostgreSQL ${{ matrix.pg }})" "$RUNNER_TEMP/test.log"
