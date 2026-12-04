@@ -92,3 +92,6 @@ on a file-backed pool it creates and destroys (DESIGN.md §10):
 ```bash
 sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" scripts/zfs-integration.sh
 ```
+
+The `zfs-integration` GitHub Actions workflow runs the same script on a hosted Ubuntu runner for
+pushes and pull requests that touch the code, and on demand.

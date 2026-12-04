@@ -1,0 +1,67 @@
+# Runs the ZFS backend contract suite and the end-to-end tests against real ZFS (CliZfs) on a
+# GitHub-hosted runner, via scripts/zfs-integration.sh: a throwaway file-backed pool, created
+# and destroyed by the script. Needs the zfs kernel module, which Ubuntu ships for its kernels;
+# if the runner's kernel has none, the "Load ZFS" step fails and says so.
+name: zfs-integration
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "crates/**"
+      - "scripts/zfs-integration.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/zfs-integration.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "scripts/zfs-integration.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/zfs-integration.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zfs-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  real-zfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ZFS and PostgreSQL 16
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zfsutils-linux postgresql-16
+          # Postgres runs per test, as the postgres user the package created; the packaged
+          # cluster is not needed.
+          sudo systemctl stop postgresql || true
+          id postgres
+          /usr/lib/postgresql/16/bin/postgres --version
+
+      - name: Load ZFS
+        run: |
+          if ! sudo modprobe zfs; then
+            echo "no zfs module for $(uname -r); trying linux-modules-extra"
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe zfs
+          fi
+          test -e /dev/zfs
+          zfs version
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo --version
+
+      - name: Real-ZFS tests
+        run: |
+          sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            scripts/zfs-integration.sh

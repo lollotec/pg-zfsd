@@ -334,7 +334,7 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
   sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" scripts/zfs-integration.sh
   ```
 
-  The tests select real ZFS through `PGZFSD_TEST_ZFS_PARENT=<pool>/<dataset>`, an existing dataset. Each test creates its own uniquely named dataset below it, refuses one that already exists, and destroys only that one. If the variable is set but the dataset is unusable, the tests fail rather than fall back to the fake. Fault injection (failed clones, destroys and mounts; pauses that simulate crashes) wraps either backend, so the same tests run on both. Afterwards, check by hand that clones are near-instant and nearly zero-size (`zfs list -o used,refer`).
+  The tests select real ZFS through `PGZFSD_TEST_ZFS_PARENT=<pool>/<dataset>`, an existing dataset. Each test creates its own uniquely named dataset below it, refuses one that already exists, and destroys only that one. If the variable is set but the dataset is unusable, the tests fail rather than fall back to the fake. Fault injection (failed clones, destroys and mounts; pauses that simulate crashes) wraps either backend, so the same tests run on both. Afterwards, check by hand that clones are near-instant and nearly zero-size (`zfs list -o used,refer`). The `zfs-integration` GitHub Actions workflow (`.github/workflows/zfs-integration.yml`) runs the script on a hosted Ubuntu 24.04 runner, with Ubuntu's ZFS packages and kernel module.
 - **Manual smoke test** via the CLI against a running daemon. Assuming the default unit setup, enable the service with:
 
   ```bash
