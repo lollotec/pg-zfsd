@@ -47,7 +47,8 @@ async fn privilege_path() {
     assert!(c.start(&socket_only(&c, 5432), TIMEOUT).await.is_err());
 
     stop(&c).await;
-    assert!(!pgzfsd::pg::cluster::process_alive(pid), "postmaster still alive after stop");
+    assert!(!pgzfsd::procfs::process_alive(pid), "postmaster still alive after stop");
+    assert!(c.server_processes().is_empty());
     // Stopping a stopped cluster is a no-op.
     c.stop(StopMode::Fast, TIMEOUT).await.unwrap();
 }
@@ -66,10 +67,13 @@ async fn start_failure_reports_log() {
     let err = c.start(&s, Duration::from_secs(20)).await.unwrap_err().to_string();
     assert!(err.contains("shared_buffers"), "{err}");
     assert_eq!(c.running_pid().unwrap(), None);
+    assert!(c.server_processes().is_empty());
 }
 
-/// `stop` escalates to SIGKILL when pg_ctl can't stop the postmaster (simulated with SIGSTOP).
-#[tokio::test]
+/// `stop` escalates to SIGKILL when pg_ctl can't stop the postmaster (simulated with SIGSTOP),
+/// and also kills children that outlive it: each child leads its own process group, and a
+/// backend busy in a CPU-bound query doesn't notice postmaster death.
+#[tokio::test(flavor = "multi_thread")]
 async fn stop_escalates_to_kill() {
     require_root();
     let root = temp_root();
@@ -79,12 +83,62 @@ async fn stop_escalates_to_kill() {
     let _guard = StopOnDrop(c.clone());
     c.start(&socket_only(&c, 5432), TIMEOUT).await.unwrap();
     let pid = c.running_pid().unwrap().unwrap();
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), nix::sys::signal::Signal::SIGSTOP).unwrap();
 
+    let busy = c.connect(5432, "postgres").await.unwrap();
+    let query = tokio::spawn(async move {
+        busy.query_one("SELECT count(*) FROM generate_series(1, 100000000000)", &[]).await
+    });
+    // Wait for the backend to be running the query.
+    let watcher = c.connect(5432, "postgres").await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let n: i64 = watcher
+            .query_one("SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT count(*) FROM generate_series%' AND state = 'active'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        if n == 1 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "busy query never started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(watcher);
+    let children_before: Vec<u32> = c.server_processes().into_iter().filter(|p| *p != pid).collect();
+    assert!(children_before.len() >= 3, "{children_before:?}");
+
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), nix::sys::signal::Signal::SIGSTOP).unwrap();
     c.stop(StopMode::Fast, Duration::from_secs(2)).await.unwrap();
+
     assert_eq!(c.running_pid().unwrap(), None);
-    assert!(!pgzfsd::pg::cluster::process_alive(pid));
+    assert!(!pgzfsd::procfs::process_alive(pid));
+    // What makes a dataset busy is gone when stop returns...
+    assert!(c.server_processes().is_empty(), "left: {:?}", c.server_processes());
+    // ...and every child has exited or is finishing an exit that already closed its files.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    for child in children_before {
+        while pgzfsd::procfs::process_alive(child) {
+            assert!(std::time::Instant::now() < deadline, "child {child} survived");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     assert!(!c.layout.pgdata().join("postmaster.pid").exists());
+    assert!(query.await.unwrap().is_err());
+}
+
+/// `prepare` refuses to run under a live server (it would delete the socket).
+#[tokio::test]
+async fn prepare_refuses_running_cluster() {
+    require_root();
+    let root = temp_root();
+    let c = cluster(root.path());
+    prepare(&c);
+    c.initdb(&initdb_opts()).await.unwrap();
+    let _guard = StopOnDrop(c.clone());
+    c.start(&socket_only(&c, 5432), TIMEOUT).await.unwrap();
+    assert!(c.prepare("", "").is_err());
+    assert!(c.layout.run_dir().join(".s.PGSQL.5432").exists());
+    stop(&c).await;
 }
 
 /// Dump from one cluster, restore into another with the import policy: objects end up owned by
@@ -233,6 +287,9 @@ async fn fake_zfs_clones_are_isolated_clusters() {
     }
 
     assert!(zfs.destroy_recursive("tank/p/t/v1").await.is_err());
+    // A running instance makes its dataset busy.
+    let err = zfs.destroy_recursive("tank/p/i/a").await.unwrap_err().to_string();
+    assert!(err.contains("dataset is busy"), "{err}");
     for (_, c, _, name) in &clones {
         stop(c).await;
         zfs.destroy_recursive(&format!("tank/p/i/{name}")).await.unwrap();

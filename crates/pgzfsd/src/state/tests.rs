@@ -185,7 +185,7 @@ fn refresh_latest_and_origin() {
 
     // Origin mode targets v1 and leaves the origin alone.
     assert_eq!(s.begin_refresh("a", RefreshMode::Origin).unwrap().id, v1);
-    let a = s.finish_refresh("a", RefreshMode::Origin).unwrap();
+    let a = s.finish_refresh("a").unwrap();
     assert_eq!((a.template_id, a.origin_template_id, a.pending_source), (v1, v1, None));
 
     // Latest mode targets the head and moves the origin with it.
@@ -195,11 +195,11 @@ fn refresh_latest_and_origin() {
     assert_eq!(target.id, v2);
     let a = s.instance("a").unwrap().unwrap();
     assert_eq!((a.status, a.pending_source), (InstanceStatus::Refreshing, Some(v2)));
-    let a = s.finish_refresh("a", RefreshMode::Latest).unwrap();
+    let a = s.finish_refresh("a").unwrap();
     assert_eq!((a.template_id, a.origin_template_id), (v2, v2));
     assert_eq!((a.status, a.restart_attempts, a.error), (InstanceStatus::Ready, 0, None));
 
-    assert!(matches!(s.finish_refresh("a", RefreshMode::Latest), Err(Error::InvalidState(_))));
+    assert!(matches!(s.finish_refresh("a"), Err(Error::InvalidState(_))));
     assert!(matches!(s.begin_refresh("zz", RefreshMode::Latest), Err(Error::InstanceNotFound(_))));
 }
 

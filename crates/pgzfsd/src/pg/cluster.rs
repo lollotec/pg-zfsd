@@ -3,6 +3,10 @@
 //! Every tool runs as the unprivileged OS user (see [`super::runas`]). Postmasters are started
 //! with `pg_ctl start -w -l <log>`: pg_ctl puts the postmaster in its own session and redirects
 //! its output to the log, so it outlives daemon restarts and never holds the daemon's pipes.
+//!
+//! Every server process (postmaster and children) runs with its cwd in the data directory, and
+//! each child calls `setsid()` itself, so process groups don't capture them. "No server
+//! processes left" is therefore checked via `/proc/<pid>/cwd` (see [`crate::procfs`]).
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -13,6 +17,8 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
+
+use crate::procfs;
 
 use super::binaries::PgBinaries;
 use super::runas::{self, OsUser};
@@ -89,8 +95,12 @@ impl Cluster {
 
     /// Create `pgdata/`, `run/`, `conf/` and `log/` owned by the OS user (mode 0700), empty
     /// `run/` of stale sockets and lock files, and (re)write the daemon-managed `pg_hba.conf` and
-    /// `pg_ident.conf`. Idempotent; this is also the fix-up step for a fresh clone.
+    /// `pg_ident.conf`. Idempotent; this is also the fix-up step for a fresh clone. Refused
+    /// while a postmaster is running here, since it would delete the live socket.
     pub fn prepare(&self, hba: &str, ident: &str) -> Result<()> {
+        if let Some(pid) = self.running_pid()? {
+            return Err(Error::InvalidState(format!("postmaster {pid} is running; not preparing")));
+        }
         let l = &self.layout;
         for dir in [l.pgdata(), l.run_dir(), l.conf_dir(), l.log_dir()] {
             std::fs::create_dir_all(&dir)?;
@@ -130,7 +140,8 @@ impl Cluster {
     }
 
     /// `pg_ctl start -w` with the given `-c` settings, after checking `PG_VERSION` against the
-    /// binaries. On failure the error carries the tail of the server log.
+    /// binaries. On failure the error carries the tail of the server log, and any half-started
+    /// server is stopped, so `Err` always means "not running".
     pub async fn start(&self, settings: &BTreeMap<String, String>, timeout: Duration) -> Result<()> {
         self.bins.check_data_dir(&self.layout.pgdata())?;
         if let Some(pid) = self.running_pid()? {
@@ -156,37 +167,81 @@ impl Cluster {
             .stdout(Stdio::from(pg_ctl_log.try_clone()?))
             .stderr(Stdio::from(pg_ctl_log));
 
-        let status = tokio::time::timeout(timeout + Duration::from_secs(5), cmd.status())
-            .await
-            .map_err(|_| Error::Postgres(format!("pg_ctl start timed out after {timeout:?}")))??;
-        if !status.success() {
-            return Err(Error::Postgres(format!(
-                "pg_ctl start failed ({status}): {}",
-                self.log_tail(20)
-            )));
+        let failure = match tokio::time::timeout(timeout + Duration::from_secs(5), cmd.status()).await {
+            Ok(Ok(status)) if status.success() => return Ok(()),
+            Ok(Ok(status)) => format!("pg_ctl start failed ({status})"),
+            // pg_ctl never ran, so nothing was started.
+            Ok(Err(e)) => return Err(Error::Postgres(format!("spawning pg_ctl: {e}"))),
+            Err(_) => format!("pg_ctl start timed out after {timeout:?}"),
+        };
+        let tail = self.log_tail(20);
+        if let Err(e) = self.stop(StopMode::Immediate, Duration::from_secs(10)).await {
+            tracing::error!(pgdata = %self.layout.pgdata().display(), error = %e, "could not stop half-started server");
         }
-        Ok(())
+        Err(Error::Postgres(format!("{failure}: {tail}")))
     }
 
-    /// Stop the postmaster, starting with `mode` and escalating: fast → immediate → SIGKILL of
-    /// the postmaster's process group. Each pg_ctl attempt waits up to `timeout`. Stopping a
-    /// cluster that is not running is a no-op.
+    /// Stop the server, starting with `mode` and escalating: fast → immediate → SIGKILL of the
+    /// postmaster. Each pg_ctl attempt waits up to `timeout`. Stopping a cluster that is not
+    /// running is a no-op.
     ///
-    /// Returns only once the postmaster process has exited, not merely removed its pid file
-    /// (which is all `pg_ctl stop -w` waits for), so the dataset can be destroyed right after.
+    /// Returns only once no server process is left in the data directory: `pg_ctl stop -w`
+    /// returns when the pid file is removed, while the postmaster may still be exiting, and after
+    /// a SIGKILL its children (each in its own process group) can outlive it. Either would make
+    /// the dataset busy. Stragglers get a grace period, then SIGKILL.
     pub async fn stop(&self, mode: StopMode, timeout: Duration) -> Result<()> {
-        let Some(original) = self.running_pid()? else {
-            return self.clear_stale_pid_files();
-        };
-        self.stop_postmaster(mode, timeout).await?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while process_alive(original) {
-            if Instant::now() > deadline {
-                return Err(Error::Postgres(format!("postmaster {original} still exiting after stop")));
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        if self.running_pid()?.is_some() {
+            self.stop_postmaster(mode, timeout).await?;
         }
-        Ok(())
+        self.kill_stragglers(Duration::from_secs(5)).await?;
+        self.clear_stale_pid_files()
+    }
+
+    /// Server processes whose cwd is in this data directory: a `postgres` executable, or one
+    /// whose executable can no longer be read. An exiting process loses its `exe` link (memory is
+    /// released) before it closes its files and drops its cwd, so it may still make the dataset
+    /// busy. Running as root, that is the only case where `exe` is unreadable but `cwd` is not.
+    pub fn server_processes(&self) -> Vec<u32> {
+        procfs::processes_with_cwd_in(&self.layout.pgdata())
+            .into_iter()
+            .filter(|p| match &p.exe {
+                // Matches `postgres` and `postgres (deleted)` (binary replaced by an upgrade).
+                Some(exe) => exe
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().split(' ').next() == Some("postgres")),
+                None => true,
+            })
+            .map(|p| p.pid)
+            .collect()
+    }
+
+    /// Wait up to `grace` for server processes to exit on their own, then SIGKILL the rest and
+    /// wait for them to go.
+    async fn kill_stragglers(&self, grace: Duration) -> Result<()> {
+        let poll = Duration::from_millis(20);
+        let deadline = Instant::now() + grace;
+        while !self.server_processes().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(poll).await;
+        }
+        let stragglers = self.server_processes();
+        if stragglers.is_empty() {
+            return Ok(());
+        }
+        tracing::warn!(?stragglers, pgdata = %self.layout.pgdata().display(), "killing leftover server processes");
+        for pid in &stragglers {
+            kill(*pid)?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = self.server_processes();
+            if left.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(Error::Postgres(format!("server processes {left:?} survived SIGKILL")));
+            }
+            tokio::time::sleep(poll).await;
+        }
     }
 
     async fn stop_postmaster(&self, mode: StopMode, timeout: Duration) -> Result<()> {
@@ -210,19 +265,13 @@ impl Cluster {
             }
         }
 
-        // Re-check identity immediately before killing anything.
+        // Re-check identity immediately before killing anything. Children are left to
+        // kill_stragglers, which finds them by cwd.
         if let Some(pid) = self.running_pid()? {
             tracing::warn!(pid, pgdata = %self.layout.pgdata().display(), "killing postmaster");
-            kill_postmaster(pid)?;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while self.running_pid()?.is_some() {
-                if Instant::now() > deadline {
-                    return Err(Error::Postgres(format!("postmaster {pid} survived SIGKILL")));
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            kill(pid)?;
         }
-        self.clear_stale_pid_files()
+        Ok(())
     }
 
     /// PID of the postmaster serving this data directory, if it is alive.
@@ -355,28 +404,8 @@ impl Cluster {
     }
 }
 
-/// Whether `pid` exists and has not yet exited. A zombie has exited (and released its files and
-/// cwd) but awaits reaping by its parent, which for a detached postmaster is init.
-pub fn process_alive(pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    // Format: `pid (comm) state ...`; comm may contain spaces or parentheses.
-    match stat.rfind(')').and_then(|i| stat[i + 1..].split_whitespace().next()) {
-        Some(state) => !matches!(state, "Z" | "X" | "x"),
-        None => false,
-    }
-}
-
-/// SIGKILL the postmaster and its children. pg_ctl starts the postmaster with `setsid()`, so it
-/// leads its own process group; kill the whole group when that holds, else just the pid.
-fn kill_postmaster(pid: u32) -> Result<()> {
-    let pid = Pid::from_raw(pid as i32);
-    let result = match nix::unistd::getpgid(Some(pid)) {
-        Ok(pgid) if pgid == pid => signal::killpg(pgid, Signal::SIGKILL),
-        _ => signal::kill(pid, Signal::SIGKILL),
-    };
-    match result {
+fn kill(pid: u32) -> Result<()> {
+    match signal::kill(Pid::from_raw(pid as i32), Signal::SIGKILL) {
         Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
         Err(e) => Err(Error::Postgres(format!("kill {pid}: {e}"))),
     }
@@ -392,12 +421,6 @@ mod tests {
             OsUser { name: "nobody".into(), uid: 0, gid: 0 },
             ClusterLayout::new(root),
         )
-    }
-
-    #[test]
-    fn process_alive_detects_self_and_missing() {
-        assert!(process_alive(std::process::id()));
-        assert!(!process_alive(999_999_999));
     }
 
     #[test]

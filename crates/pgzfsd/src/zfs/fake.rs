@@ -11,7 +11,8 @@
 //! Semantics the daemon relies on are reproduced: creating needs an existing parent (a pool, the
 //! first path component, always exists); clones get only the properties passed to them, not
 //! their origin's; `destroy -r` removes descendants and their snapshots but fails while a
-//! snapshot has clones outside the tree; destroying a missing dataset is a no-op.
+//! snapshot has clones outside the tree, or while any process has its cwd inside one of the
+//! datasets (ZFS's "dataset is busy"); destroying a missing dataset is a no-op.
 //!
 //! Every change writes data before metadata when creating, and metadata before data when
 //! destroying, both via rename. On open, directories the metadata doesn't know are deleted, so a
@@ -256,6 +257,14 @@ impl Zfs for FakeZfs {
         }
 
         for d in &datasets {
+            let busy = crate::procfs::processes_with_cwd_in(&self.data_dir(d));
+            if !busy.is_empty() {
+                let pids: Vec<u32> = busy.iter().map(|p| p.pid).collect();
+                return Err(Error::Zfs(format!("cannot destroy '{d}': dataset is busy (pids {pids:?})")));
+            }
+        }
+
+        for d in &datasets {
             meta.datasets.remove(d);
         }
         for s in &snapshots {
@@ -405,6 +414,24 @@ mod tests {
         zfs.destroy_recursive("tank/pgzfsd").await.unwrap();
         let entries = std::fs::read_dir(zfs.root().join("data")).unwrap().count();
         assert_eq!(entries, 0);
+    }
+
+    #[tokio::test]
+    async fn destroy_refuses_busy_dataset() {
+        let (_d, zfs) = pool().await;
+        let ds = "tank/pgzfsd/instances/a";
+        zfs.create(ds, &BTreeMap::new()).await.unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(zfs.mountpoint(ds).await.unwrap())
+            .spawn()
+            .unwrap();
+        let err = zfs.destroy_recursive("tank/pgzfsd/instances").await.unwrap_err().to_string();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(err.contains("dataset is busy"), "{err}");
+        assert!(zfs.mountpoint(ds).await.is_ok(), "nothing destroyed");
+        zfs.destroy_recursive(ds).await.unwrap();
     }
 
     #[tokio::test]

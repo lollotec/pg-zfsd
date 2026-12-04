@@ -29,8 +29,13 @@ Typical consumers are Rails apps and CI jobs that want a fresh `DATABASE_URL`.
 - Every Postgres process (`initdb`, `pg_ctl`, `postgres`, `pg_restore`) is spawned as the unprivileged `postgres` OS user. This uses `std::os::unix::process::CommandExt::uid/gid`, because Postgres refuses to run as root.
 - Postmasters are started via `pg_ctl start -w`, so they detach from the daemon. The daemon tracks them through `postmaster.pid` plus a pidfd. This gives one uniform code path for instances it started and instances it *adopts* after a daemon restart.
 - The systemd unit uses `KillMode=process`, so restarting or upgrading the daemon does not bounce every database.
-- Child tools run with a cleared environment (so `PG*` variables can't redirect them), `LC_ALL=C`, null stdin, and kill-on-drop under a timeout. `pg_ctl start` always gets `-l <log>` and file (never pipe) stdio. `pg_ctl` calls `setsid()` and redirects the postmaster to the log, so the postmaster never holds the daemon's pipes and leads its own process group.
-- **Stopping** escalates `pg_ctl stop -m fast` → `-m immediate` → SIGKILL of the postmaster's process group, and returns only once the postmaster has actually exited. `pg_ctl stop -w` returns when the pid file is removed, while the process may still hold files open, and a `zfs destroy` at that moment fails with "dataset is busy".
+- Child tools run with a cleared environment (so `PG*` variables can't redirect them), `LC_ALL=C`, null stdin, and kill-on-drop under a timeout. `pg_ctl start` always gets `-l <log>` and file (never pipe) stdio. `pg_ctl` calls `setsid()` and redirects the postmaster to the log, so the postmaster never holds the daemon's pipes.
+- **Stopping** escalates `pg_ctl stop -m fast` → `-m immediate` → SIGKILL of the postmaster. It returns only once no server process is left in the data directory, because either kind of straggler makes a following `zfs destroy` fail with "dataset is busy":
+  - `pg_ctl stop -w` returns when the pid file is removed, while the postmaster may still be exiting.
+  - After a SIGKILL, children can outlive the postmaster. Each child calls `setsid()`, so process groups don't capture them, and a backend busy in a CPU-bound query doesn't notice postmaster death.
+
+  Server processes are found by `/proc/<pid>/cwd` inside `pgdata` (every server process runs there) plus a `postgres` executable, or an unreadable one, which as root means the process is exiting but may still hold files. After a grace period the stragglers get SIGKILL.
+- **`start`** stops any half-started server when `pg_ctl start` fails or times out, so an error always means "not running". **`prepare`** (the fix-up step) refuses to run while a postmaster is running, since it empties `run/`.
 - **Liveness** (`running_pid`) trusts `postmaster.pid` only if its data-directory line names this `pgdata` (a clone carries the template's file), and `/proc/<pid>/cwd` is this `pgdata` too, which guards against PID reuse.
 
 ## 2. ZFS dataset layout
@@ -100,7 +105,7 @@ The source is a server-local path. It is **canonicalized** (symlinks and `..` re
 1. Take the instance lock. Set status `refreshing` and set `pending_source` to the target template id: `template_heads[name]` or `origin_template_id`. The clone is taken from that template's `@ready` snapshot.
 2. Run `pg_ctl stop -m fast`, escalating to `-m immediate` after a timeout. Then `zfs destroy -r instances/<name>`.
 3. Re-clone from the `pending_source` template's `@ready` snapshot and run the **same fix-ups and start sequence as provision**, keeping the same port, password and name, so the `DATABASE_URL` is unchanged.
-4. Set `template_id` to the new template (and, in `latest` mode, `origin_template_id` too), clear `pending_source`, mark the instance `ready`, then trigger GC.
+4. Set both `template_id` and `origin_template_id` to `pending_source`, clear it, mark the instance `ready`, then trigger GC. In `latest` mode this makes the new template the origin; in `origin` mode `pending_source` already is the origin. Completing therefore needs only persisted state, so reconciliation can finish an interrupted refresh without knowing its mode.
 
 Both refresh modes and provision share one `clone_and_start(source_snapshot)` routine.
 
@@ -230,7 +235,7 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
 
 ## 9. Milestones
 
-- **M1 (done).** Workspace, config, the `Zfs` trait with `FakeZfs`, `pg::cluster` (initdb, start, stop with escalation, liveness, superuser connect, dump check and restore, run-as-user), and the SQLite state layer (foreign keys enforced, migrations via `user_version`, and the import, provision, refresh and GC transactions).
+- **M1 (done).** Workspace, config, the `Zfs` trait with `FakeZfs` (including the "dataset is busy" check), `pg::cluster` (initdb, start, stop with escalation and straggler sweep, liveness, superuser connect, dump check and restore, run-as-user), and the SQLite state layer (foreign keys enforced, migrations via `user_version`, and the import, provision, refresh and GC transactions).
 - **M2.** Import, provision and destroy with `FakeZfs` and real PG16, plus the shared `clone_and_start` routine.
 - **M3.** Refresh in both modes, template GC, the TTL reaper, startup reconciliation and the supervisor.
 - **M4.** HTTP API, auth, the CLI and the systemd unit.

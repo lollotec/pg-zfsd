@@ -9,6 +9,7 @@ pub mod names;
 pub mod ops;
 pub mod pg;
 pub mod ports;
+pub mod procfs;
 pub mod state;
 pub mod supervisor;
 pub mod zfs;

@@ -404,21 +404,20 @@ impl State {
         Ok(template)
     }
 
-    /// Complete a refresh: the instance now runs `pending_source` (which also becomes its origin
-    /// in `latest` mode), and is `ready` with a clean restart count.
-    pub fn finish_refresh(&self, name: &str, mode: RefreshMode) -> Result<InstanceRecord> {
+    /// Complete a refresh: the instance now runs `pending_source`, and is `ready` with a clean
+    /// restart count. `pending_source` also becomes the origin: in `latest` mode that is the new
+    /// template, and in `origin` mode it already is the origin. So completion needs only persisted
+    /// state, and reconciliation can finish a refresh without knowing its mode.
+    pub fn finish_refresh(&self, name: &str) -> Result<InstanceRecord> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE instances SET
                  template_id = pending_source,
-                 origin_template_id = CASE WHEN ?2 THEN pending_source ELSE origin_template_id END,
-                 pending_source = NULL, status = ?3, restart_attempts = 0, error = NULL
-             WHERE name = ?1 AND status = ?4 AND pending_source IS NOT NULL",
-            params![
-                name, mode == RefreshMode::Latest, InstanceStatus::Ready.as_str(),
-                InstanceStatus::Refreshing.as_str()
-            ],
+                 origin_template_id = pending_source,
+                 pending_source = NULL, status = ?2, restart_attempts = 0, error = NULL
+             WHERE name = ?1 AND status = ?3 AND pending_source IS NOT NULL",
+            params![name, InstanceStatus::Ready.as_str(), InstanceStatus::Refreshing.as_str()],
         )?;
         if changed != 1 {
             return Err(Error::InvalidState(format!("instance {name} has no refresh in progress")));
