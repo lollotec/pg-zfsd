@@ -340,7 +340,10 @@ mod tests {
         assert!(cfg.listen.tcp.is_some() && cfg.auth.token_sha256.len() == 1);
         assert_eq!(cfg.zfs, ZfsBackend::Cli {});
         // And a key in the wrong table is an error, not ignored.
-        assert!(Config::parse(&format!("{example}\n[port_range]\nkeep_previous = 2\n")).is_err());
+        let misplaced = example.replace("end = 6999\n", "end = 6999\nkeep_previous = 2\n");
+        assert_ne!(misplaced, example);
+        let err = Config::parse(&misplaced).unwrap_err().to_string();
+        assert!(err.contains("unknown field `keep_previous`"), "{err}");
     }
 
     #[test]
