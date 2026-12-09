@@ -1,57 +1,129 @@
 # pg-zfsd configuration (see docs/DESIGN.md §7). Install as /etc/pgzfsd/config.toml.
 #
+# Every key is listed. Uncommented keys are required, or are set here to a value you will
+# probably want to change; commented keys show their default unless the comment says otherwise.
+# Unknown keys are errors, except in [instance_profile] and [pool_root_props].
+#
 # TOML puts every key after a [table] header into that table, so all top-level keys, commented
 # or not, are listed before the first table below.
 
-pool_root = "tank/pgzfsd"
+pool_root = "tank/pgzfsd"           # parent ZFS dataset; created if missing
+# state_dir = "/var/lib/pgzfsd"     # state database and logs; made root-only (0700)
 # PostgreSQL 18 or later; pg_major must match the binaries in pg_bin_dir.
 pg_bin_dir = "/usr/lib/postgresql/18/bin"
 pg_major = 18
+# os_user = "postgres"              # OS user Postgres runs as
+
+# ---- Networking -------------------------------------------------------------------------------
+#
+# Two separate things accept connections on this host:
+#
+#   1. The pg-zfsd API, which the pgzfs CLI and other clients use to provision, refresh and
+#      destroy instances. It is configured in the [listen] table below, and nothing in this
+#      section affects it.
+#   2. The Postgres instances, one per provisioned database, each on its own port from
+#      [port_range]. They are configured by the keys in this section, and [listen] does not
+#      affect them.
+#
+# The two are independent: the API can stay on a Unix socket while the databases are reachable
+# over the network, or the other way round.
+#
+# advertise_host is not bound to anything. It is only the host name written into the
+# DATABASE_URL the API returns, postgres://<app_role>:<password>@<advertise_host>:<port>/<app_database>,
+# so set it to the name or address your database clients use to reach this machine. It must
+# agree with instance_listen_addresses and hba_allowed_cidrs, or clients get a URL they cannot
+# connect to. For database clients on other machines, for example:
+#
+#   advertise_host = "db-host.internal"
+#   instance_listen_addresses = "*"
+#   hba_allowed_cidrs = ["10.0.0.0/8"]
+#
 advertise_host = "localhost"
-# Dumps to import; readable by the postgres user (pg_restore reads them as it), and not inside
-# state_dir (default /var/lib/pgzfsd, root-only).
-import_dir = "/srv/pgzfsd/imports"
-default_template = "myapp"
-default_ttl_secs = 86400            # 24h; 0 = no expiry
-instance_refquota = "20G"
+# listen_addresses for every instance ("*" = all interfaces). app_role can log in only over
+# TCP, so "" (Unix socket only) leaves instances unusable through DATABASE_URL.
+# instance_listen_addresses = "*"
+# Networks allowed to log in as app_role over TCP (SCRAM password), written into each instance's
+# pg_hba.conf; connections from anywhere else are rejected even though Postgres listens there.
+# hba_allowed_cidrs = ["127.0.0.1/32", "::1/128"]
+
+# ---- Templates and imports --------------------------------------------------------------------
+
+# Role and database created in every template and named in DATABASE_URL. Each must be a plain
+# lowercase identifier (^[a-z_][a-z0-9_]{0,62}$) other than "postgres".
+# app_role = "app"
+# app_database = "app"
 # initdb settings for new templates.
 # template_encoding = "UTF8"
 # template_locale = "C.UTF-8"
 
+# Dumps to import; readable by os_user (pg_restore reads them as it), and not inside state_dir.
+import_dir = "/srv/pgzfsd/imports"
+# import_jobs = 4                   # pg_restore --jobs
+# import_timeout_secs = 21600       # 6h per restore
+# allow_restore_errors = false      # true: a restore with errors succeeds, errors returned as warnings
+
 # Extensions a dump may use; created as superuser before pg_restore runs. A dump needing any
-# other extension fails to import.
+# other extension fails to import. Default: none.
 # template_extensions = ["postgis", "pg_trgm"]
 
 # SQL files run as superuser in the app database after the restore (e.g. anonymisation).
+# Default: none.
 # post_restore_sql = ["/etc/pgzfsd/anonymise.sql"]
 
-# Lifecycle (defaults shown).
+# ---- Instances --------------------------------------------------------------------------------
+
+default_template = "myapp"          # used when a request names none; omit to require one
+default_ttl_secs = 86400            # 24h, when a request gives none; 0 or omitted = no expiry
+instance_refquota = "20G"           # ZFS refquota per instance; omit for no limit
+# max_instances = 50
+# max_concurrent_provisions = 4
+# pg_start_timeout_secs = 120       # per start attempt
+# pg_stop_timeout_secs = 30         # per stop attempt
+
+# ---- Lifecycle --------------------------------------------------------------------------------
+
 # keep_previous = 1                 # previous templates kept per name, beyond those in use
 # orphan_policy = "warn"            # or "destroy": tagged datasets with no row in state
-# reap_interval_secs = 60
-# health_interval_secs = 10
+# reap_interval_secs = 60           # how often expired instances are destroyed
+# health_interval_secs = 10         # how often the supervisor checks instances
 # max_restart_attempts = 5          # then the instance is failed until refreshed
 # restart_backoff_base_ms = 1000    # doubles per attempt, capped at 60 s
 # restart_stable_secs = 600         # uptime after which the restart count resets
 
 # ---- tables -----------------------------------------------------------------------------------
 
+# Ports for instances, inclusive. Unless instance_listen_addresses is "", ports another process
+# is already listening on are skipped.
 [port_range]
 start = 6000
 end = 6999
 
-# Per-instance postgres -c settings. Uncomment to override the ephemeral defaults
-# (fsync/synchronous_commit/full_page_writes off: fast, NOT crash-safe).
+# Postgres -c settings for every instance (string values), overriding the template's
+# postgresql.conf. This table replaces the whole default profile, so list every setting you
+# want: one left out gets the Postgres default. The defaults are shown, except shared_buffers
+# (default "128MB"); fsync, synchronous_commit and full_page_writes off make instances fast but
+# NOT crash-safe. port, listen_addresses, unix_socket_directories, hba_file and ident_file are
+# set by the daemon and cannot be overridden here.
 # [instance_profile]
 # shared_buffers = "256MB"
-# max_connections = "100"
-# fsync = "on"
+# max_connections = "50"
+# fsync = "off"
+# synchronous_commit = "off"
+# full_page_writes = "off"
 
-# API listeners. The Unix socket is mode 0660 with group unix_group (members may use the API;
-# without a group, only root may). The optional TCP listener requires a bearer token. Responses
-# include DB passwords: TCP for loopback/trusted networks only, or behind a TLS-terminating proxy.
+# ZFS properties set on pool_root when the daemon creates it (not on an existing one); datasets
+# below inherit them. This table replaces the defaults shown.
+# [pool_root_props]
+# compression = "lz4"
+# atime = "off"
+
+# The pg-zfsd API only: it has no effect on the Postgres instances or on DATABASE_URL (see
+# Networking above). The Unix socket is mode 0660 with group unix_group, whose members may use
+# the API; without a group, only root may. The group must exist. The optional TCP listener
+# requires at least one [auth] token. API responses include database passwords: keep TCP on
+# loopback or a trusted network, or put a TLS-terminating proxy in front.
 [listen]
-unix = "/run/pgzfsd/api.sock"
+unix = "/run/pgzfsd/api.sock"       # the default
 unix_group = "pgzfsd"
 # tcp = "127.0.0.1:7432"
 
@@ -59,7 +131,11 @@ unix_group = "pgzfsd"
 # [auth]
 # token_sha256 = ["<64 hex characters>"]
 
-# ZFS backend. "fake" (directories standing in for datasets, no copy-on-write) is for
-# development and tests only.
+# ZFS backend: "cli" runs the zfs command. The alternative, for development and tests only, uses
+# directories standing in for datasets (no copy-on-write):
+#
+#   backend = "fake"
+#   root = "/var/tmp/pgzfsd-fake"
+#
 # [zfs]
 # backend = "cli"
