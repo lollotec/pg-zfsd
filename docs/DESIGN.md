@@ -220,34 +220,7 @@ An instance is `{name, status, template_name, template_id, origin_template_id, p
 
 ## 7. Configuration (TOML, `/etc/pgzfsd/config.toml`)
 
-Unknown keys are errors in every table except `[instance_profile]`, which is a free map of Postgres settings. `packaging/config.example.toml` lists every top-level key before the first `[table]`, since TOML would put a key uncommented further down into the table above it; a unit test uncomments every setting in place and checks each takes effect.
-
-| Key(s) | Purpose |
-|---|---|
-| `pool_root` | ZFS parent dataset (`<pool>/pgzfsd`) |
-| `pg_bin_dir`, `pg_major` | Postgres binaries and the major version they serve (18 or later) |
-| `os_user` | OS user Postgres runs as |
-| `port_range` | Ports available to instances |
-| `advertise_host` | Host name put in `DATABASE_URL` |
-| `instance_listen_addresses`, `hba_allowed_cidrs` | Network exposure of instances |
-| `app_role`, `app_database` | Role and database created in templates. Validated as plain identifiers (and not `postgres`), as are `hba_allowed_cidrs` as CIDRs, because they are rendered into `pg_hba.conf` and `DATABASE_URL` |
-| `template_encoding`, `template_locale` | `initdb` encoding and locale for new templates (default `UTF8`, `C.UTF-8`) |
-| `default_template` | Template used when provisioning names none |
-| `default_ttl_secs` | TTL applied when none is given |
-| `max_instances`, `instance_refquota` | Capacity limits |
-| `instance_profile` | Map of `-c` settings. Defaults to an ephemeral profile: `shared_buffers=128MB`, `max_connections=50`, `fsync=off`, `synchronous_commit=off`, `full_page_writes=off`. Documented as unsafe for durable data. |
-| `import_dir`, `import_jobs`, `import_timeout_secs` | Allowed import source directory (dumps must be readable by `os_user`; checked at startup, and it may not be inside the root-only `state_dir`); `pg_restore -j`; restore timeout |
-| `template_extensions`, `allow_restore_errors` | Extensions a dump may use (created as superuser); whether restore errors are tolerated |
-| `post_restore_sql` | SQL files run as superuser in the app database after the restore |
-| `pool_root_props` | Properties set on `pool_root` when the daemon creates it (default `compression=lz4`, `atime=off`) |
-| `max_concurrent_provisions`, `pg_start_timeout_secs`, `pg_stop_timeout_secs` | Provision concurrency; timeouts for each start and each stop attempt |
-| `max_restart_attempts`, `restart_backoff_base_ms`, `restart_stable_secs` | Supervisor restarts before an instance is marked `failed` (default 5); first backoff, doubling per attempt (default 1000 ms); uptime after which the count resets (default 600 s) |
-| `health_interval_secs`, `reap_interval_secs` | How often the supervisor (default 10 s) and the TTL reaper (default 60 s) run |
-| `keep_previous` | Previous templates kept per name |
-| `orphan_policy` | `warn` or `destroy` |
-| `listen.unix`, `listen.unix_group`, `listen.tcp` | API socket path, the group allowed to use it (mode 0660; root only without one), optional TCP listener |
-| `auth.token_sha256` | Bearer tokens for TCP, as SHA-256 hex digests (validated at load); `echo -n "$TOKEN" \| pgzfsd --hash-token` prints one |
-| `[zfs] backend` | `cli` (default), or `fake` with `root = "<dir>"`: directories instead of datasets, for development and tests only. A non-empty `root` without the fake pool's `meta.json` is refused, since opening a fake pool deletes directories it doesn't know |
+Every key, its default and its validation are documented in [CONFIG.md](CONFIG.md); `packaging/config.example.toml` lists them all. Unknown keys are errors (except in the free maps `[instance_profile]` and `[pool_root_props]`), and values rendered into `pg_hba.conf` and `DATABASE_URL` (`app_role`, `app_database`, `hba_allowed_cidrs`) are validated at load.
 
 ## 8. Code layout (Cargo workspace)
 

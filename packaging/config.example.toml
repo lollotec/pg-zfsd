@@ -1,4 +1,4 @@
-# pg-zfsd configuration (see docs/DESIGN.md §7). Install as /etc/pgzfsd/config.toml.
+# pg-zfsd configuration (see docs/CONFIG.md). Install as /etc/pgzfsd/config.toml.
 #
 # Every key is listed. Uncommented keys are required, or are set here to a value you will
 # probably want to change; commented keys show their default unless the comment says otherwise.

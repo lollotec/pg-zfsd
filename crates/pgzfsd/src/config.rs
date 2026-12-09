@@ -1,4 +1,4 @@
-//! Daemon configuration, read from TOML (default `/etc/pgzfsd/config.toml`). DESIGN.md §7.
+//! Daemon configuration, read from TOML (default `/etc/pgzfsd/config.toml`). See docs/CONFIG.md.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
