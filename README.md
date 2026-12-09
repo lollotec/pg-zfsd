@@ -14,6 +14,7 @@ PostgreSQL, both with a directory-backed ZFS stand-in and, in CI, on real OpenZF
 (Ubuntu 24.04's, on a file-backed pool). Run `scripts/zfs-integration.sh` on your own host too
 before relying on it there: its OpenZFS version and kernel may differ.
 The architecture is described in [docs/DESIGN.md](docs/DESIGN.md); milestones are in §9.
+Configuration is described in [docs/CONFIG.md](docs/CONFIG.md).
 
 ## Layout
 
@@ -39,11 +40,10 @@ sudo install -D -m 0640 packaging/config.example.toml /etc/pgzfsd/config.toml
 sudo install -m 0644 packaging/pgzfsd.service /etc/systemd/system/
 ```
 
-Edit `/etc/pgzfsd/config.toml`: at least `pool_root` (a dataset name on an existing pool; it is
-created, with `compression=lz4` and `atime=off`, if missing), `pg_bin_dir`/`pg_major`,
-`import_dir` and `advertise_host`. Create the import directory: members of `pgzfsd` put dumps
-there, and the `postgres` user must be able to read them. Then check the config, start the
-daemon, and add users who may use the API to the `pgzfsd` group:
+Edit `/etc/pgzfsd/config.toml`: at least `pool_root`, `pg_bin_dir`/`pg_major`, `import_dir` and
+`advertise_host` (see [docs/CONFIG.md](docs/CONFIG.md) for every setting). Create the import
+directory: members of `pgzfsd` put dumps there, and the `postgres` user must be able to read them.
+Then check the config, start the daemon, and add users who may use the API to the `pgzfsd` group:
 
 ```bash
 sudo install -d -m 2775 -g pgzfsd /srv/pgzfsd/imports
@@ -68,8 +68,8 @@ pgzfs refresh <name>                        # onto the newest template; same URL
 pgzfs rm <name>
 ```
 
-Users in the socket's group (`listen.unix_group`) may use the API. See
-`packaging/config.example.toml`, `packaging/pgzfsd.service` and `packaging/pgzfsd.sysusers`.
+Users in the socket's group (`listen.unix_group`) may use the API. Configuration is described in
+[docs/CONFIG.md](docs/CONFIG.md); see also `packaging/pgzfsd.service` and `packaging/pgzfsd.sysusers`.
 
 ## Development
 
