@@ -63,7 +63,25 @@ async fn import_provision_destroy_lifecycle() {
     let b = d.provision(&CreateInstanceRequest { ttl_secs: Some(3600), ..req(Some("b")) }).await.unwrap();
     assert_eq!(b.instance.expires_at, Some(b.instance.created_at + 3600));
     assert_eq!(count_items(&connect(&b.database_url).await.unwrap()).await, 5);
-    assert!(matches!(d.provision(&req(Some("b"))).await, Err(Error::InstanceExists(_))));
+    assert!(b.created);
+    // Creating it again returns the same instance, untouched: same port, password and expiry,
+    // whatever the request's other fields say.
+    let retry = CreateInstanceRequest { ttl_secs: Some(60), template: Some("nope".into()), ..req(Some("b")) };
+    let again = d.provision(&retry).await.unwrap();
+    assert!(!again.created);
+    assert_eq!(again.database_url, b.database_url);
+    assert_eq!(
+        (again.instance.port, again.instance.expires_at, again.instance.created_at),
+        (b.instance.port, b.instance.expires_at, b.instance.created_at)
+    );
+    assert_eq!(d.state.instances().unwrap().len(), 2);
+    // Two concurrent creates of one name: one provisions, the other waits for it and gets it.
+    let e = req(Some("e"));
+    let (x, y) = tokio::join!(d.provision(&e), d.provision(&e));
+    let (x, y) = (x.unwrap(), y.unwrap());
+    assert!(x.created != y.created, "exactly one created it");
+    assert_eq!((x.database_url, x.instance.status), (y.database_url, InstanceStatus::Ready));
+    d.destroy("e").await.unwrap();
 
     // v2 becomes the head; new instances get it, existing ones keep v1.
     let v2 = env.import("app", "v2.dump").await.unwrap();
@@ -276,8 +294,9 @@ async fn failed_cleanup_keeps_the_row_for_destroy() {
     assert_eq!(row.status, InstanceStatus::Failed);
     assert!(row.error.as_deref().unwrap().contains("cleanup failed"), "{:?}", row.error);
     assert!(env.datasets("instances").await.contains(&d.instance_dataset("a")));
-    // The name stays taken until the leftovers are gone.
-    assert!(matches!(d.provision(&req(Some("a"))).await, Err(Error::InstanceExists(_))));
+    // The name stays taken until the leftovers are gone: creating it returns the failed row.
+    let again = d.provision(&req(Some("a"))).await.unwrap();
+    assert_eq!((again.created, again.instance.status), (false, InstanceStatus::Failed));
 
     // Destroy fails while the fault lasts, keeping the row; then succeeds.
     assert!(d.destroy("a").await.is_err());
