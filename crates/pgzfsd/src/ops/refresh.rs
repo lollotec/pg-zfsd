@@ -30,7 +30,7 @@ impl<Z: Zfs> Daemon<Z> {
         };
         self.gc_quietly().await;
         let database_url = self.database_url(&refreshed);
-        Ok(Provisioned { instance: refreshed, database_url })
+        Ok(Provisioned { instance: refreshed, database_url, created: false })
     }
 
     /// Carry out a recorded refresh of `inst` (status `refreshing`) to `target`, its

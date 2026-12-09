@@ -96,7 +96,8 @@ async fn lifecycle_through_the_cli() {
     let url = cli(sock, &["create", "--name", "a", "--ttl", "1h", "--print-url"]).await.unwrap();
     let url = url.trim();
     assert_eq!(count_items(&connect(url).await.unwrap()).await, 7);
-    assert!(cli_err(sock, &["create", "--name", "a"]).await.contains("instance_exists"));
+    // Creating it again is idempotent: the same instance, same URL.
+    assert_eq!(cli(sock, &["create", "--name", "a", "--print-url"]).await.unwrap().trim(), url);
     assert!(cli_err(sock, &["create", "--name", "Bad"]).await.contains("invalid_name"));
     assert!(cli_err(sock, &["create", "--template", "nope"]).await.contains("no_template"));
 
@@ -226,6 +227,9 @@ async fn client_disconnect_does_not_cancel_the_operation() {
     }
     let inst = d.state.instance("d").unwrap().unwrap();
     assert_eq!(count_items(&connect(&d.database_url(&inst)).await.unwrap()).await, 7);
+    // Retrying the create returns the instance the first request made: 200, not 201.
+    let retry = raw(&api.socket, &post("/v1/instances", r#"{"name":"d"}"#)).await;
+    assert!(retry.starts_with("HTTP/1.1 200") && retry.contains(&d.database_url(&inst)), "{retry}");
     d.destroy("d").await.unwrap();
     api.stop.cancel();
     api.server.await.unwrap().unwrap();

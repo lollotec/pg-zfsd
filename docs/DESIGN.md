@@ -118,6 +118,8 @@ The source is a server-local path. It is **canonicalized** (symlinks and `..` re
 6. Connect through the socket as `postgres` (peer auth) and run `ALTER ROLE <app> PASSWORD '<verifier>'` with a SCRAM-SHA-256 verifier computed by the daemon, so the plaintext password never reaches the server or its logs.
 7. Mark the instance `ready` and return `{name, port, database_url, template, expires_at}`.
 
+**Idempotent by name.** If a name is given and an instance of that name already exists, provision returns it as it is (in whatever status, with its own template, port, password and expiry) and does nothing else; the API answers 200 instead of 201. The check is made under the instance lock, before the template is resolved, so a create that races another create of the same name waits for it and returns its result, and a retried create (say, after a client timeout) gets the instance the first one made. Generated names are always new.
+
 On failure, steps 3–6 undo only what they created (stop the server, destroy the clone) and the row is deleted. If the clone itself fails, for example because a dataset of that name already exists without a row, nothing is destroyed: that dataset isn't this attempt's to remove. If undoing fails too (say the dataset is busy), the row is **kept** as `failed` with both errors, so `destroy` can retry the cleanup: deleting it would strand a dataset that no command could reach, and leave its name unusable.
 
 ### Refresh (`mode = latest | origin`)
@@ -181,7 +183,7 @@ Background loops (reaper and supervisor) stop between passes, never in the middl
 POST   /v1/templates/{name}/imports   {source:{kind:"path",path}} → 202 {job_id, template_id}
 GET    /v1/imports/{job_id}                                      → job: status, error, source, log tail
 GET    /v1/templates[/{name}]                                    → templates: status, is_head, instance_refs, error
-POST   /v1/instances   {template?, name?, ttl_secs?}             → 201 instance
+POST   /v1/instances   {template?, name?, ttl_secs?}             → 201 instance (200 if `name` exists)
 GET    /v1/instances[/{name}]                                    → instance(s)
 POST   /v1/instances/{name}/refresh  {mode:"latest"|"origin"}    → 200 instance
 POST   /v1/instances/{name}/extend   {ttl_secs}                  → 200 instance (expires now + ttl; 0 = never)
@@ -196,7 +198,7 @@ An instance is `{name, status, template_name, template_id, origin_template_id, p
 | 400 | `bad_request` (malformed JSON, unknown field, bad path parameter), `invalid_name`, `import_path_outside_root` |
 | 401 | `unauthorized` (TCP without a valid token) |
 | 404 | `instance_not_found`, `no_template`, `job_not_found`, `not_found` (no such endpoint) |
-| 409 | `instance_exists`, `invalid_state`, `pg_major_mismatch` |
+| 409 | `instance_exists` (only if no free generated name was found), `invalid_state`, `pg_major_mismatch` |
 | 413 | `payload_too_large` (bodies are capped at 64 KiB) |
 | 422 | `dump_rejected` (missing or unreadable dump, extension not allowed, ...) |
 | 503 | `ports_exhausted`, `instance_limit` |

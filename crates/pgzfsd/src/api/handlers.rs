@@ -165,7 +165,9 @@ pub async fn create_instance<Z: Zfs + 'static>(
 ) -> Res<(StatusCode, Json<wire::Instance>)> {
     let req = body(req)?;
     let p = app.run(|d| async move { d.provision(&req).await }).await?;
-    Ok((StatusCode::CREATED, Json(instance_to_wire(&app.daemon, &p.instance))))
+    // 201 for a new instance, 200 for an existing one returned as is.
+    let status = if p.created { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((status, Json(instance_to_wire(&app.daemon, &p.instance))))
 }
 
 pub async fn list_instances<Z: Zfs + 'static>(State(app): S<Z>) -> Res<Json<Vec<wire::Instance>>> {
