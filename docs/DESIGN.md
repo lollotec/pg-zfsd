@@ -181,6 +181,8 @@ Background loops (reaper and supervisor) stop between passes, never in the middl
 
 ```
 POST   /v1/templates/{name}/imports   {source:{kind:"path",path}} → 202 {job_id, template_id}
+GET    /v1/templates/{name}/imports                              → that name's import jobs, oldest first (no log)
+GET    /v1/imports                                               → all import jobs, oldest first (no log)
 GET    /v1/imports/{job_id}                                      → job: status, error, source, log tail
 GET    /v1/templates[/{name}]                                    → templates: status, is_head, instance_refs, error
 POST   /v1/instances   {template?, name?, ttl_secs?}             → 201 instance (200 if `name` exists)
@@ -216,7 +218,7 @@ An instance is `{name, status, template_name, template_id, origin_template_id, p
 
 **Transport security.** Responses contain DB passwords. The TCP listener is therefore off by default, requires at least one bearer token when enabled, and is documented for loopback (the example config uses `127.0.0.1`) or trusted networks only, or behind a TLS-terminating proxy. Native TLS (via `rustls`) is a later option. Tokens are configured as SHA-256 digests (`pgzfsd --hash-token` prints one), so the config file holds no usable secret; a presented token is hashed and compared against every digest in constant time. Request logs carry method, path, status and duration only, never headers or bodies.
 
-**CLI.** `pgzfs` mirrors these endpoints: `import [--wait]`, `job`, `templates`, `create`, `ls`, `refresh`, `extend`, `rm`, `health`, with `--json` for raw responses. For example, `pgzfs create --template myapp --ttl 4h --print-url` prints only the URL, convenient for `export DATABASE_URL=$(…)` in CI and Rails. It talks to the socket (`--socket`, `$PGZFS_SOCKET`) or to the TCP listener (`--url http://host:port`, `$PGZFS_URL`). The token comes only from `$PGZFS_TOKEN`, since command-line arguments are visible in `ps`. The client speaks plain HTTP: across untrusted networks, tunnel to the socket (e.g. `ssh -L`). Errors exit with status 1 and print `code (status): message`. `create` and `refresh` also exit with status 1 when the instance they return is not `ready` (a create of an existing name returns it in whatever status it is in, `failed` included): the instance is still printed, except with `--print-url`, which prints nothing, so `$(…)` never captures the URL of an instance that isn't serving.
+**CLI.** `pgzfs` mirrors these endpoints: `import [--wait]`, `job`, `jobs [template]`, `templates`, `create`, `ls`, `refresh`, `extend`, `rm`, `health`, with `--json` for raw responses. For example, `pgzfs create --template myapp --ttl 4h --print-url` prints only the URL, convenient for `export DATABASE_URL=$(…)` in CI and Rails. It talks to the socket (`--socket`, `$PGZFS_SOCKET`) or to the TCP listener (`--url http://host:port`, `$PGZFS_URL`). The token comes only from `$PGZFS_TOKEN`, since command-line arguments are visible in `ps`. The client speaks plain HTTP: across untrusted networks, tunnel to the socket (e.g. `ssh -L`). Errors exit with status 1 and print `code (status): message`. `create` and `refresh` also exit with status 1 when the instance they return is not `ready` (a create of an existing name returns it in whatever status it is in, `failed` included): the instance is still printed, except with `--print-url`, which prints nothing, so `$(…)` never captures the URL of an instance that isn't serving.
 
 ## 7. Configuration (TOML, `/etc/pgzfsd/config.toml`)
 

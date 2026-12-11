@@ -69,6 +69,7 @@ adopts them when it starts again. `pgzfs rm` stops and destroys an instance.
 
 ```bash
 pgzfs import myapp myapp.dump --wait        # dump under the daemon's import_dir
+pgzfs jobs                                  # import jobs and their ids; pgzfs job <id> for one
 export DATABASE_URL=$(pgzfs create --ttl 4h --print-url)
 pgzfs ls
 pgzfs refresh <name> --mode origin          # back to the data it was created with

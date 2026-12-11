@@ -120,6 +120,21 @@ fn publishing_flips_the_head() {
 }
 
 #[test]
+fn import_jobs_are_listed_oldest_first_with_their_template_name() {
+    let s = State::open_in_memory().unwrap();
+    assert!(s.import_jobs(None).unwrap().is_empty());
+    let v1 = import(&s, "app", 1);
+    let other = import(&s, "other", 2);
+    let v2 = import(&s, "app", 3);
+    let listed = |name| s.import_jobs(name).unwrap().into_iter().map(|(j, n)| (j.template_id, n)).collect::<Vec<_>>();
+    assert_eq!(listed(None), [(v1, "app".into()), (other, "other".into()), (v2, "app".into())]);
+    assert_eq!(listed(Some("app")), [(v1, "app".into()), (v2, "app".into())]);
+    assert!(listed(Some("nope")).is_empty());
+    let (job, _) = &s.import_jobs(Some("other")).unwrap()[0];
+    assert_eq!(s.import_job(job.id).unwrap().unwrap().template_id, other);
+}
+
+#[test]
 fn failed_import_does_not_become_head() {
     let s = State::open_in_memory().unwrap();
     let v1 = import(&s, "app", 1);

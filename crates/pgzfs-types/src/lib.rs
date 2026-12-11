@@ -81,6 +81,20 @@ pub struct ImportJob {
     pub finished_at: Option<UnixSeconds>,
 }
 
+/// An import job as listed by `GET /v1/imports`: [`ImportJob`] without its log.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportJobSummary {
+    pub job_id: Uuid,
+    pub template_id: Uuid,
+    pub template_name: String,
+    /// The dump, as resolved on the daemon host.
+    pub source: String,
+    pub status: JobStatus,
+    pub error: Option<String>,
+    pub started_at: UnixSeconds,
+    pub finished_at: Option<UnixSeconds>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Template {
     pub id: Uuid,

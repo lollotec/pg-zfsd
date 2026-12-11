@@ -15,7 +15,7 @@ use clap::Parser as _;
 use common::env::*;
 use common::*;
 use pgzfs::{Client, Endpoint};
-use pgzfs_types::{Instance, InstanceStatus, Template};
+use pgzfs_types::{ImportJobSummary, Instance, InstanceStatus, Template};
 use pgzfsd::api;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
@@ -123,6 +123,17 @@ async fn lifecycle_through_the_cli() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(cli_err(sock, &["job", &uuid::Uuid::new_v4().to_string()]).await.contains("job_not_found"));
+    // Both imports are listed, oldest first; the rejected ones never became jobs.
+    let jobs = cli(sock, &["jobs"]).await.unwrap();
+    let lines: Vec<&str> = jobs.lines().collect();
+    assert!(lines.len() == 3 && lines[0].starts_with("JOB") && lines[2].starts_with(&job_id), "{jobs}");
+    assert!(lines[1].contains("seven.dump") && lines[2].contains("three.dump") && lines[2].contains("succeeded"));
+    assert_eq!(cli(sock, &["jobs", "app"]).await.unwrap(), jobs);
+    let listed: Vec<ImportJobSummary> = serde_json::from_str(&cli(sock, &["--json", "jobs"]).await.unwrap()).unwrap();
+    assert_eq!(listed.last().map(|j| j.job_id.to_string()), Some(job_id.clone()));
+    assert!(listed.iter().all(|j| j.template_name == "app" && j.finished_at.is_some()));
+    assert!(cli_err(sock, &["jobs", "nope"]).await.contains("no_template"));
+    assert!(cli_err(sock, &["jobs", "Bad"]).await.contains("invalid_name"));
     let templates: Vec<Template> =
         serde_json::from_str(&cli(sock, &["--json", "templates", "app"]).await.unwrap()).unwrap();
     assert_eq!(templates.len(), 2);
