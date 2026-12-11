@@ -91,7 +91,22 @@ end = {port_end}
         let d = self.daemon.take().expect("daemon is open");
         let Ok(d) = Arc::try_unwrap(d) else { panic!("daemon still shared at restart") };
         drop(d);
-        self.daemon = Some(Arc::new(self.open().await));
+        // Other tests in this binary fork children (run-as-`postgres` commands) concurrently. A
+        // child forked just before the drop holds a copy of the lock file's descriptor until it
+        // execs (close-on-exec), so the lock can outlive the daemon briefly. A real restart is a
+        // new process and has no such window.
+        let cfg = || Config::parse(&self.config).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let d = loop {
+            let zfs = FlakyZfs::with_faults(self.pool.zfs(), Arc::clone(&self.faults));
+            match Daemon::open(cfg(), zfs).await {
+                Err(pgzfsd::Error::AlreadyRunning(_)) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await
+                }
+                r => break r.unwrap(),
+            }
+        };
+        self.daemon = Some(Arc::new(d));
     }
 
     /// Run SQL directly against the state database, behind the daemon's back.
