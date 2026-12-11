@@ -25,6 +25,7 @@ Configuration is described in [docs/CONFIG.md](docs/CONFIG.md).
 | `crates/pgzfs-types` | API request/response types shared by both |
 | `packaging/` | systemd unit, example config |
 | `scripts/zfs-integration.sh` | runs the tests against real ZFS on a throwaway pool |
+| `scripts/package-release.sh` | builds the release tarball into `dist/` |
 
 ## Installing
 
@@ -39,6 +40,12 @@ sudo systemd-sysusers
 sudo install -D -m 0640 packaging/config.example.toml /etc/pgzfsd/config.toml
 sudo install -m 0644 packaging/pgzfsd.service /etc/systemd/system/
 ```
+
+Or use a release tarball instead of building: each `v*` tag has a GitHub release with
+`pg-zfsd-<version>-x86_64-unknown-linux-gnu.tar.gz` (built on Ubuntu 24.04 with glibc
+2.39; hosts with an older glibc may not run it) and its `.sha256`. Unpack it and run the same commands from its directory, with
+`bin/` in place of `target/release/`. `scripts/package-release.sh` builds the same tarball
+locally, in `dist/`.
 
 Edit `/etc/pgzfsd/config.toml`: at least `pool_root`, `pg_bin_dir`/`pg_major`, `import_dir` and
 `advertise_host` (see [docs/CONFIG.md](docs/CONFIG.md) for every setting). Create the import
@@ -95,7 +102,9 @@ sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" scripts/zfs-in
 
 GitHub Actions runs two workflows. `ci` checks formatting (`cargo fmt`), runs clippy with
 warnings as errors, and runs the unit tests and the end-to-end tests on PostgreSQL 18 and 19 for
-every push and pull request. `zfs-integration` runs the real-ZFS script on both versions for
+every push and pull request; once those pass, it packages the release tarball (a workflow
+artifact on every run, and a GitHub release for a `v*` tag, which must match the version in
+`Cargo.toml`). `zfs-integration` runs the real-ZFS script on both versions for
 changes to the code. To install a PostgreSQL version the way CI does (Debian or Ubuntu):
 
 ```bash

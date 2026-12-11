@@ -1,7 +1,8 @@
 # Formatting, lints, unit tests, and the end-to-end tests against real PostgreSQL (with the
 # directory-backed FakeZfs backend) on every supported PostgreSQL major version: 18, the oldest
 # supported, and the newest release. Real ZFS is covered by zfs-integration.yml. The Rust
-# toolchain is pinned in rust-toolchain.toml.
+# toolchain is pinned in rust-toolchain.toml. The package job builds the release tarball and, for a
+# v* tag, publishes it as a GitHub release.
 name: ci
 
 on:
@@ -72,3 +73,52 @@ jobs:
       - name: Annotate results
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: scripts/ci-annotate-tests.sh "e2e (PostgreSQL ${{ matrix.pg }})" "$RUNNER_TEMP/test.log"
+
+  package:
+    # Release tarball (binaries, systemd unit, sysusers snippet, example config, docs) from
+    # scripts/package-release.sh, kept as a workflow artifact on every run. A v* tag also
+    # publishes it as a GitHub release, once every other job has passed.
+    needs: [lint, test, e2e]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # gh release create; only used on tags
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - name: Version
+        id: version
+        run: |
+          crate=$(cargo metadata --no-deps --format-version 1 --locked \
+            | sed -n 's/.*"name":"pgzfsd","version":"\([^"]*\)".*/\1/p')
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$crate" ]; then
+              echo "::error title=package::tag $GITHUB_REF_NAME does not match the workspace version $crate in Cargo.toml"
+              exit 1
+            fi
+            version=$crate
+          else
+            version="$crate-g${GITHUB_SHA::7}"
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - name: Build and package
+        id: package
+        run: |
+          archive=$(scripts/package-release.sh "${{ steps.version.outputs.version }}" | tail -n 1)
+          echo "archive=$archive" >>"$GITHUB_OUTPUT"
+          echo "name=$(basename "$archive" .tar.gz)" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.archive }}.sha256
+          if-no-files-found: error
+      - name: GitHub release
+        if: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "pg-zfsd $GITHUB_REF_NAME" \
+            "${{ steps.package.outputs.archive }}" "${{ steps.package.outputs.archive }}.sha256"
