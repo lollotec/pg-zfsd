@@ -7,13 +7,13 @@ from ZFS copy-on-write clones of the latest imported template database.
 pg_dump file ──import──▶ templates/<id>@ready ──zfs clone──▶ instances/<name> ──▶ DATABASE_URL
 ```
 
-**Status:** all five milestones are done. The daemon covers import, provision, refresh (`latest` and `origin`), destroy, template GC, TTL
+**Status:** the daemon covers import, provision, refresh (`latest` and `origin`), destroy, template GC, TTL
 expiry, crash recovery and postmaster supervision, served over an HTTP API (Unix socket, optional
 TCP with bearer tokens) with the `pgzfs` CLI. Everything is tested end to end against real
 PostgreSQL, both with a directory-backed ZFS stand-in and, in CI, on real OpenZFS
 (Ubuntu 24.04's, on a file-backed pool). Run `scripts/zfs-integration.sh` on your own host too
 before relying on it there: its OpenZFS version and kernel may differ.
-The architecture is described in [docs/DESIGN.md](docs/DESIGN.md); milestones are in §9.
+The architecture is described in [docs/DESIGN.md](docs/DESIGN.md); what is planned but not yet built is in §9.
 Configuration is described in [docs/CONFIG.md](docs/CONFIG.md).
 
 ## Layout
