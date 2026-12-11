@@ -78,7 +78,8 @@ jobs:
   package:
     # Release tarball (binaries, systemd unit, sysusers snippet, example config, docs) from
     # scripts/package-release.sh, built natively for each target on its own runner and kept as a
-    # workflow artifact on every run. The release job publishes them for a v* tag.
+    # workflow artifact on every run; the aarch64 leg runs the unit tests first. The release job
+    # publishes them for a v* tag.
     name: package (${{ matrix.target }})
     needs: [lint, test, e2e]
     runs-on: ${{ matrix.runner }}
@@ -90,10 +91,19 @@ jobs:
             runner: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
+            # The test job covers x86_64; this is the only place the unit tests run on aarch64.
+            unit-tests: true
     steps:
       - uses: actions/checkout@v5
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
+      - name: Unit tests
+        id: tests
+        if: ${{ matrix.unit-tests }}
+        run: cargo test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Annotate results
+        if: ${{ matrix.unit-tests && !cancelled() && steps.tests.outcome != 'skipped' }}
+        run: scripts/ci-annotate-tests.sh "unit tests (${{ matrix.target }})" "$RUNNER_TEMP/test.log"
       - name: Version
         id: version
         run: |
