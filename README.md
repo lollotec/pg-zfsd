@@ -42,8 +42,9 @@ sudo install -m 0644 packaging/pgzfsd.service /etc/systemd/system/
 ```
 
 Or use a release tarball instead of building: each `v*` tag has a GitHub release with
-`pg-zfsd-<version>-x86_64-unknown-linux-gnu.tar.gz` (built on Ubuntu 24.04 with glibc
-2.39; hosts with an older glibc may not run it) and its `.sha256`. Unpack it and run the same commands from its directory, with
+`pg-zfsd-<version>-x86_64-unknown-linux-gnu.tar.gz` and
+`pg-zfsd-<version>-aarch64-unknown-linux-gnu.tar.gz` (each built natively on Ubuntu 24.04 with
+glibc 2.39; hosts with an older glibc may not run them), each with its `.sha256`. Unpack it and run the same commands from its directory, with
 `bin/` in place of `target/release/`. `scripts/package-release.sh` builds the same tarball
 locally, in `dist/`.
 
@@ -105,9 +106,9 @@ sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" scripts/zfs-in
 ```
 
 GitHub Actions runs two workflows. `ci` checks formatting (`cargo fmt`), runs clippy with
-warnings as errors, and runs the unit tests and the end-to-end tests on PostgreSQL 18 and 19 for
-every push and pull request; once those pass, it packages the release tarball (a workflow
-artifact on every run, and a GitHub release for a `v*` tag, which must match the version in
+warnings as errors, and runs the unit tests and the end-to-end tests on PostgreSQL 18 and 19, on x86_64 and
+aarch64, for every push and pull request; once those pass, it packages the release tarballs for
+x86_64 and aarch64 (workflow artifacts on every run, and a GitHub release for a `v*` tag, which must match the version in
 `Cargo.toml`). `zfs-integration` runs the real-ZFS script on both versions for
 changes to the code. To install a PostgreSQL version the way CI does (Debian or Ubuntu):
 
