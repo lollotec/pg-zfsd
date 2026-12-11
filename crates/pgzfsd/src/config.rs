@@ -148,14 +148,35 @@ pub struct Listen {
     /// Group owning the Unix socket (mode 0660); its members may use the API. Without one, only
     /// root may. Must exist.
     pub unix_group: Option<String>,
-    /// Optional TCP listener. Responses contain passwords: bind to loopback or a trusted
-    /// network, or put a TLS-terminating proxy in front.
-    pub tcp: Option<SocketAddr>,
+    /// TCP listener addresses: one address or a list, none by default. Responses contain
+    /// passwords: bind to loopback or a trusted network, or put a TLS-terminating proxy in front.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub tcp: Vec<SocketAddr>,
 }
 
 impl Default for Listen {
     fn default() -> Self {
-        Self { unix: defaults::unix_socket(), unix_group: None, tcp: None }
+        Self { unix: defaults::unix_socket(), unix_group: None, tcp: Vec::new() }
+    }
+}
+
+/// Accept either a single value or a list of them.
+fn one_or_many<'de, D, T>(deserializer: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany<T> {
+        One(T),
+        Many(Vec<T>),
+    }
+    // Untagged errors are uninformative; say what was expected.
+    match OneOrMany::deserialize(deserializer) {
+        Ok(OneOrMany::One(v)) => Ok(vec![v]),
+        Ok(OneOrMany::Many(v)) => Ok(v),
+        Err(_) => Err(serde::de::Error::custom("expected an address such as \"127.0.0.1:7432\" or a list of them")),
     }
 }
 
@@ -220,8 +241,13 @@ impl Config {
         if self.max_concurrent_provisions == 0 {
             return Err(Error::Config("max_concurrent_provisions must be at least 1".into()));
         }
-        if self.listen.tcp.is_some() && self.auth.token_sha256.is_empty() {
+        if !self.listen.tcp.is_empty() && self.auth.token_sha256.is_empty() {
             return Err(Error::Config("listen.tcp requires at least one auth.token_sha256".into()));
+        }
+        for (i, addr) in self.listen.tcp.iter().enumerate() {
+            if self.listen.tcp[..i].contains(addr) {
+                return Err(Error::Config(format!("listen.tcp lists {addr} more than once")));
+            }
         }
         for digest in &self.auth.token_sha256 {
             if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -369,7 +395,7 @@ mod tests {
         assert_eq!(cfg.instance_profile.get("fsync").map(String::as_str), Some("off"));
         assert_eq!(cfg.orphan_policy, OrphanPolicy::Warn);
         assert_eq!(cfg.listen.unix_group.as_deref(), Some("pgzfsd"));
-        assert_eq!(cfg.listen.tcp, None);
+        assert!(cfg.listen.tcp.is_empty());
         assert_eq!((cfg.template_encoding.as_str(), cfg.template_locale.as_str()), ("UTF8", "C.UTF-8"));
     }
 
@@ -398,7 +424,8 @@ mod tests {
         assert_eq!(cfg.post_restore_sql.len(), 1);
         assert_eq!((cfg.keep_previous, cfg.restart_stable_secs), (1, 600));
         assert_eq!(cfg.instance_profile.get("shared_buffers").map(String::as_str), Some("256MB"));
-        assert!(cfg.listen.tcp.is_some() && cfg.auth.token_sha256.len() == 1);
+        assert_eq!(cfg.listen.tcp, ["127.0.0.1:7432".parse().unwrap(), "[::1]:7432".parse().unwrap()]);
+        assert_eq!(cfg.auth.token_sha256.len(), 1);
         assert_eq!(cfg.zfs, ZfsBackend::Cli {});
         // And a key in the wrong table is an error, not ignored.
         let misplaced = example.replace("end = 6999\n", "end = 6999\nkeep_previous = 2\n");
@@ -444,9 +471,30 @@ mod tests {
     }
 
     #[test]
+    fn tcp_takes_one_address_or_a_list() {
+        let base = include_str!("../../../packaging/config.example.toml");
+        let digest = "ab".repeat(32);
+        let parse = |tcp: &str| {
+            let text = base.replace("# tcp = [\"127.0.0.1:7432\", \"[::1]:7432\"]", &format!("tcp = {tcp}"));
+            assert_ne!(text, base);
+            Config::parse(&format!("{text}[auth]\ntoken_sha256 = [\"{digest}\"]\n")).map(|c| c.listen.tcp)
+        };
+        let v4: SocketAddr = "127.0.0.1:7432".parse().unwrap();
+        let v6: SocketAddr = "[::1]:7433".parse().unwrap();
+        assert_eq!(parse("\"127.0.0.1:7432\"").unwrap(), [v4]);
+        assert_eq!(parse("[\"127.0.0.1:7432\", \"[::1]:7433\"]").unwrap(), [v4, v6]);
+        assert_eq!(parse("[]").unwrap(), []);
+        for bad in ["\"localhost:7432\"", "[\"127.0.0.1\"]", "7432", "[\"127.0.0.1:7432\", \"127.0.0.1:7432\"]"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        // An empty list needs no token.
+        Config::parse(&base.replace("# tcp = [\"127.0.0.1:7432\", \"[::1]:7432\"]", "tcp = []")).unwrap();
+    }
+
+    #[test]
     fn tcp_requires_tokens() {
         let text = include_str!("../../../packaging/config.example.toml")
-            .replace("# tcp = \"127.0.0.1:7432\"", "tcp = \"127.0.0.1:7432\"");
+            .replace("# tcp = [\"127.0.0.1:7432\", \"[::1]:7432\"]", "tcp = \"127.0.0.1:7432\"");
         assert!(Config::parse(&text).is_err());
         let digest = "ab".repeat(32);
         let ok = format!("{text}[auth]\ntoken_sha256 = [\"{digest}\"]\n");

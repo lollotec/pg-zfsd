@@ -22,10 +22,10 @@ use tokio_util::sync::CancellationToken;
 
 const TOKEN: &str = "test-token-123";
 
-/// The API served for an [`Env`]'s daemon on a socket in its root, plus TCP on a free port.
+/// The API served for an [`Env`]'s daemon on a socket in its root, plus TCP on two free ports.
 struct Served {
     socket: PathBuf,
-    tcp: SocketAddr,
+    tcp: Vec<SocketAddr>,
     stop: CancellationToken,
     server: tokio::task::JoinHandle<pgzfsd::Result<()>>,
 }
@@ -33,9 +33,12 @@ struct Served {
 async fn serve(env: &Env) -> Served {
     let socket = env.root.path().join("api.sock");
     let unix = api::bind_unix(&socket, Some("postgres")).unwrap();
-    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tcp_addr = tcp.local_addr().unwrap();
-    let listeners = api::Listeners { unix, unix_path: socket.clone(), tcp: Some(tcp) };
+    let mut tcp = Vec::new();
+    for _ in 0..2 {
+        tcp.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    let tcp_addr = tcp.iter().map(|l| l.local_addr().unwrap()).collect();
+    let listeners = api::Listeners { unix, unix_path: socket.clone(), tcp };
     let stop = CancellationToken::new();
     let server = tokio::spawn(api::serve(Arc::clone(env.d()), listeners, stop.clone()));
     Served { socket, tcp: tcp_addr, stop, server }
@@ -177,16 +180,19 @@ async fn http_errors_auth_and_socket_permissions() {
     let too_big = raw(sock, &post("/v1/instances", &format!("{{\"name\":\"{}\"}}", "a".repeat(100_000)))).await;
     assert!(too_big.starts_with("HTTP/1.1 413") && too_big.contains("payload_too_large"), "{too_big}");
 
-    // TCP needs a token for the API, not for /healthz.
-    let tcp = |token: Option<&str>| {
-        Client::new(Endpoint::from_url(&format!("http://{}", api.tcp), token.map(str::to_owned)).unwrap())
-    };
-    tcp(None).health().await.unwrap();
-    for token in [None, Some("wrong"), Some("")] {
-        let err = tcp(token).instances().await.unwrap_err();
-        assert_eq!(err.code(), Some("unauthorized"), "{token:?}: {err}");
+    // Every TCP listener needs a token for the API, not for /healthz.
+    assert_eq!(api.tcp.len(), 2);
+    for addr in &api.tcp {
+        let tcp = |token: Option<&str>| {
+            Client::new(Endpoint::from_url(&format!("http://{addr}"), token.map(str::to_owned)).unwrap())
+        };
+        tcp(None).health().await.unwrap();
+        for token in [None, Some("wrong"), Some("")] {
+            let err = tcp(token).instances().await.unwrap_err();
+            assert_eq!(err.code(), Some("unauthorized"), "{addr} {token:?}: {err}");
+        }
+        assert!(tcp(Some(TOKEN)).instances().await.unwrap().is_empty());
     }
-    assert!(tcp(Some(TOKEN)).instances().await.unwrap().is_empty());
     // The Unix socket needs none.
     assert!(Client::new(Endpoint::Unix(api.socket.clone())).instances().await.unwrap().is_empty());
 

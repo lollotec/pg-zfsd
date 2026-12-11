@@ -14,7 +14,7 @@ Typical consumers are Rails apps and CI jobs that want a fresh `DATABASE_URL`.
 - Import is a logical dump restored with `pg_restore`.
 - Each instance runs its own postmaster.
 - Refresh mode is chosen per call: `latest` or `origin`.
-- The interface is a JSON HTTP API, on a Unix socket plus an optional TCP listener with bearer-token auth, and a thin CLI.
+- The interface is a JSON HTTP API, on a Unix socket plus optional TCP listeners (one or more addresses) with bearer-token auth, and a thin CLI.
 
 **Defaults**
 - PostgreSQL 18 or later, one major version per deployment (configurable; the config rejects `pg_major` below 18). Dumps made by older `pg_dump` versions can still be imported. Templates record their major version, and the daemon refuses to start an instance on mismatched binaries.
@@ -214,7 +214,7 @@ An instance is `{name, status, template_name, template_id, origin_template_id, p
 - Instance names and template names must match `^[a-z][a-z0-9-]{0,39}$`. That keeps dataset names valid and keeps socket paths (`<mountpoint>/run/.s.PGSQL.<port>`) under the roughly 107-byte `sun_path` limit.
 - At startup, the daemon checks that the longest possible socket path fits under the configured mountpoint and refuses to start if it doesn't.
 
-**Transport security.** Responses contain DB passwords. The TCP listener is therefore off by default, requires at least one bearer token when enabled, and is documented for loopback (the example config uses `127.0.0.1`) or trusted networks only, or behind a TLS-terminating proxy. Native TLS (via `rustls`) is a later option. Tokens are configured as SHA-256 digests (`pgzfsd --hash-token` prints one), so the config file holds no usable secret; a presented token is hashed and compared against every digest in constant time. Request logs carry method, path, status and duration only, never headers or bodies.
+**Transport security.** Responses contain DB passwords. The TCP listeners (`listen.tcp`, one address or a list) are therefore off by default, share one router and token set, require at least one bearer token when enabled, and is documented for loopback (the example config uses `127.0.0.1`) or trusted networks only, or behind a TLS-terminating proxy. Native TLS (via `rustls`) is a later option. Tokens are configured as SHA-256 digests (`pgzfsd --hash-token` prints one), so the config file holds no usable secret; a presented token is hashed and compared against every digest in constant time. Request logs carry method, path, status and duration only, never headers or bodies.
 
 **CLI.** `pgzfs` mirrors these endpoints: `import [--wait]`, `job`, `templates`, `create`, `ls`, `refresh`, `extend`, `rm`, `health`, with `--json` for raw responses. For example, `pgzfs create --template myapp --ttl 4h --print-url` prints only the URL, convenient for `export DATABASE_URL=$(…)` in CI and Rails. It talks to the socket (`--socket`, `$PGZFS_SOCKET`) or to the TCP listener (`--url http://host:port`, `$PGZFS_URL`). The token comes only from `$PGZFS_TOKEN`, since command-line arguments are visible in `ps`. The client speaks plain HTTP: across untrusted networks, tunnel to the socket (e.g. `ssh -L`). Errors exit with status 1 and print `code (status): message`. `create` and `refresh` also exit with status 1 when the instance they return is not `ready` (a create of an existing name returns it in whatever status it is in, `failed` included): the instance is still printed, except with `--print-url`, which prints nothing, so `$(…)` never captures the URL of an instance that isn't serving.
 
@@ -285,7 +285,7 @@ Everything in §1–§8 is implemented: import, provision, refresh in both modes
 
 Planned, not implemented:
 - Streaming dump upload over HTTP into the `staging` dataset (§4, Import).
-- Native TLS on the TCP listener (§6, Transport security).
+- Native TLS on the TCP listeners (§6, Transport security).
 
 ## 10. Verification
 
@@ -300,7 +300,7 @@ Planned, not implemented:
   6. Kill the daemon in the middle of a provision, a refresh, a destroy, a GC and an import (with a leftover tool), restart it, and check that reconciliation rolls each forward or back. Crashes are simulated by aborting the operation at a pause injected into the ZFS wrapper and reopening the daemon from disk, with servers left running as `KillMode=process` leaves them.
   7. After a restart: running servers are adopted (same postmaster, same client connection), stopped ones handed to the supervisor (started on its first pass; unmountable ones end `failed`), missing datasets reported `lost`; orphans reported, and destroyed only under `orphan_policy = destroy` with a non-empty state.
   8. Kill a postmaster: the supervisor waits out the backoff, restarts it, resets the count once stable, and after `max_restart_attempts` failed starts marks it `failed` with the reason.
-  9. The API through the real CLI code: the whole lifecycle, every error code path, TCP token checks, socket permissions, and a client that disconnects mid-provision (the provision still completes; with operations run inline the test fails).
+  9. The API through the real CLI code: the whole lifecycle, every error code path, TCP token checks on two TCP listeners, socket permissions, and a client that disconnects mid-provision (the provision still completes; with operations run inline the test fails).
   10. New datasets that come up unmounted get one `zfs mount` before anything is written into them, or the import or provision fails and the dataset is destroyed. A supervisor pass lists datasets once.
   11. The `pgzfsd` binary with the fake backend: `READY=1` once serving, a second daemon on the same `state_dir` refused, SIGTERM exits cleanly and leaves databases running, and a restart adopts them.
 - **Real-ZFS integration** (on a Linux host or VM with OpenZFS, as root, with PostgreSQL 18 or later and a `postgres` user). `scripts/zfs-integration.sh` creates a pool named `pgzt-<random>` on a sparse 8 GiB file, with `compression=lz4`. It runs the contract suite and the `e2e_ops`, `e2e_recovery` and `e2e_api` tests against it with CliZfs, then destroys that pool, and never one it did not create:

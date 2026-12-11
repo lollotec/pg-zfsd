@@ -119,13 +119,14 @@ end = 6999
 
 # The pg-zfsd API only: it has no effect on the Postgres instances or on DATABASE_URL (see
 # Networking above). The Unix socket is mode 0660 with group unix_group, whose members may use
-# the API; without a group, only root may. The group must exist. The optional TCP listener
-# requires at least one [auth] token. API responses include database passwords: keep TCP on
-# loopback or a trusted network, or put a TLS-terminating proxy in front.
+# the API; without a group, only root may. The group must exist. tcp, optional, is one address
+# or a list of them to listen on (e.g. tcp = "127.0.0.1:7432") and requires at least one [auth]
+# token. API responses include database passwords: keep TCP on loopback or a trusted network, or
+# put a TLS-terminating proxy in front.
 [listen]
 unix = "/run/pgzfsd/api.sock"       # the default
 unix_group = "pgzfsd"
-# tcp = "127.0.0.1:7432"
+# tcp = ["127.0.0.1:7432", "[::1]:7432"]
 
 # SHA-256 digests of accepted bearer tokens, from: echo -n "$TOKEN" | pgzfsd --hash-token
 # [auth]
