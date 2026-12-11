@@ -1,9 +1,9 @@
 # Formatting, lints, unit tests, and the end-to-end tests against real PostgreSQL (with the
 # directory-backed FakeZfs backend) on every supported PostgreSQL major version: 18, the oldest
-# supported, and the newest release. Real ZFS is covered by zfs-integration.yml. The Rust
-# toolchain is pinned in rust-toolchain.toml. The package job builds the release tarball for x86_64
-# and aarch64 Linux, each on a native runner, and for a v* tag the release job publishes them as a
-# GitHub release.
+# supported, and the newest release, each on x86_64 and aarch64 runners. Real ZFS is covered by
+# zfs-integration.yml. The Rust toolchain is pinned in rust-toolchain.toml. The package job builds
+# the release tarball for x86_64 and aarch64 Linux, each on a native runner, and for a v* tag the
+# release job publishes them as a GitHub release.
 name: ci
 
 on:
@@ -38,8 +38,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets --features pgzfsd/e2e --locked -- -D warnings
 
   test:
-    # Unit tests and the ZFS backend contract suite (on FakeZfs); no root needed.
-    runs-on: ubuntu-24.04
+    # Unit tests and the ZFS backend contract suite (on FakeZfs); no root needed. Runs on x86_64
+    # and aarch64; the x86_64 job keeps the plain name the main branch ruleset requires.
+    name: test${{ matrix.suffix }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            suffix: ""
+          - runner: ubuntu-24.04-arm
+            suffix: " (aarch64)"
     steps:
       - uses: actions/checkout@v5
       - name: Rust toolchain (rust-toolchain.toml)
@@ -49,16 +59,26 @@ jobs:
         run: cargo test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Annotate results
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
-        run: scripts/ci-annotate-tests.sh "unit tests" "$RUNNER_TEMP/test.log"
+        run: scripts/ci-annotate-tests.sh "unit tests${{ matrix.suffix }}" "$RUNNER_TEMP/test.log"
 
   e2e:
-    name: e2e (PostgreSQL ${{ matrix.pg }})
-    runs-on: ubuntu-24.04
+    # Every supported PostgreSQL version on x86_64 and aarch64. The x86_64 jobs keep the plain
+    # names the main branch ruleset requires.
+    name: e2e (PostgreSQL ${{ matrix.pg }}${{ matrix.suffix }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         pg: [18, 19]
+        arch: [x86_64, aarch64]
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            suffix: ""
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            suffix: ", aarch64"
     steps:
       - uses: actions/checkout@v5
       - name: Install PostgreSQL ${{ matrix.pg }}
@@ -73,13 +93,12 @@ jobs:
             cargo test --workspace --features pgzfsd/e2e --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Annotate results
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
-        run: scripts/ci-annotate-tests.sh "e2e (PostgreSQL ${{ matrix.pg }})" "$RUNNER_TEMP/test.log"
+        run: scripts/ci-annotate-tests.sh "e2e (PostgreSQL ${{ matrix.pg }}${{ matrix.suffix }})" "$RUNNER_TEMP/test.log"
 
   package:
     # Release tarball (binaries, systemd unit, sysusers snippet, example config, docs) from
     # scripts/package-release.sh, built natively for each target on its own runner and kept as a
-    # workflow artifact on every run; the aarch64 leg runs the unit tests first. The release job
-    # publishes them for a v* tag.
+    # workflow artifact on every run. The release job publishes them for a v* tag.
     name: package (${{ matrix.target }})
     needs: [lint, test, e2e]
     runs-on: ${{ matrix.runner }}
@@ -91,19 +110,10 @@ jobs:
             runner: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
-            # The test job covers x86_64; this is the only place the unit tests run on aarch64.
-            unit-tests: true
     steps:
       - uses: actions/checkout@v5
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
-      - name: Unit tests
-        id: tests
-        if: ${{ matrix.unit-tests }}
-        run: cargo test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
-      - name: Annotate results
-        if: ${{ matrix.unit-tests && !cancelled() && steps.tests.outcome != 'skipped' }}
-        run: scripts/ci-annotate-tests.sh "unit tests (${{ matrix.target }})" "$RUNNER_TEMP/test.log"
       - name: Version
         id: version
         run: |

@@ -106,9 +106,9 @@ sudo env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" scripts/zfs-in
 ```
 
 GitHub Actions runs two workflows. `ci` checks formatting (`cargo fmt`), runs clippy with
-warnings as errors, and runs the unit tests and the end-to-end tests on PostgreSQL 18 and 19 for
-every push and pull request; once those pass, it runs the unit tests on aarch64 and packages the
-release tarballs for x86_64 and aarch64 (workflow artifacts on every run, and a GitHub release for a `v*` tag, which must match the version in
+warnings as errors, and runs the unit tests and the end-to-end tests on PostgreSQL 18 and 19, on x86_64 and
+aarch64, for every push and pull request; once those pass, it packages the release tarballs for
+x86_64 and aarch64 (workflow artifacts on every run, and a GitHub release for a `v*` tag, which must match the version in
 `Cargo.toml`). `zfs-integration` runs the real-ZFS script on both versions for
 changes to the code. To install a PostgreSQL version the way CI does (Debian or Ubuntu):
 
