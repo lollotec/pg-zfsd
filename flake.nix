@@ -80,6 +80,7 @@
           packages = [
             (toolchainFor pkgs)
             pkgs.postgresql_18
+            pkgs.gh
           ];
           # The e2e tests look for PostgreSQL binaries here (see README).
           shellHook = ''
