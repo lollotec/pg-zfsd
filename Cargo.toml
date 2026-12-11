@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/pgzfs-types", "crates/pgzfsd", "crates/pgzfs"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 repository = "https://github.com/lollotec/pg-zfsd"
 license = "MIT"
