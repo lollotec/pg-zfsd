@@ -3,7 +3,7 @@
 //! create dataset → prepare → read the dump's TOC (fail fast; check extensions) → initdb →
 //! socket-only start → app role and database → restore in three passes (schemas as the app role,
 //! the dump's extensions as superuser, then the rest as the app role; see [`crate::pg::toc`]) →
-//! post-restore SQL → ANALYZE → CHECKPOINT → clean stop (verified with `pg_controldata`) →
+//! post-restore SQL → VACUUM (FREEZE, ANALYZE) → CHECKPOINT → clean stop (verified with `pg_controldata`) →
 //! snapshot `@ready` → `readonly=on` → one transaction: status `ready` plus the
 //! `template_heads` flip. Any failure stops the server, destroys the dataset, and marks
 //! the template and its job failed.
@@ -244,8 +244,13 @@ impl<Z: Zfs + 'static> Daemon<Z> {
                 .map_err(|e| Error::Postgres(format!("{}: {}", file.display(), Error::from(e))))?;
         }
 
-        log.line("analyze and checkpoint");
-        db.batch_execute("ANALYZE").await?;
+        // Freeze, not just analyze: clones then start with every page hinted, all-visible and
+        // all-frozen, and with no inserts owed an autovacuum (statistics survive the clean stop).
+        // Otherwise each clone's first autovacuum, or on PostgreSQL 19 its first reads, rewrite
+        // nearly every heap page and diverge from the snapshot (DESIGN.md §4 Import, step 9).
+        log.line("vacuum freeze, analyze and checkpoint");
+        wait_for_restore_backends(&db).await?;
+        db.batch_execute("VACUUM (FREEZE, ANALYZE)").await?;
         drop(db);
         superuser.batch_execute("CHECKPOINT").await?;
         drop(superuser);
@@ -302,4 +307,20 @@ impl<Z: Zfs + 'static> Daemon<Z> {
             Err(e) => job.log.line(&format!("destroying {} failed: {e}", job.dataset)),
         }
     }
+}
+
+/// Wait (up to 30 s) for `pg_restore`'s server backends in the app database to exit. A backend
+/// that is still exiting can flush its insert counts after the vacuum reset them, and every clone
+/// would then start owing that table an autovacuum.
+async fn wait_for_restore_backends(db: &tokio_postgres::Client) -> Result<()> {
+    const SQL: &str = "SELECT count(*) FROM pg_stat_activity \
+                       WHERE datname = current_database() AND pid <> pg_backend_pid()";
+    for _ in 0..300 {
+        let others: i64 = db.query_one(SQL, &[]).await?.get(0);
+        if others == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
 }
