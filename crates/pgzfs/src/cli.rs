@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
-use pgzfs_types::{CreateInstanceRequest, ImportJob, Instance, JobStatus, RefreshMode, Template};
+use pgzfs_types::{CreateInstanceRequest, ImportJob, Instance, InstanceStatus, JobStatus, RefreshMode, Template};
 use uuid::Uuid;
 
 use crate::client::{Client, Endpoint};
@@ -239,13 +239,23 @@ mod erased {
     }
 }
 
+/// The result of `create` or `refresh`: an error unless the instance is `ready`. A create of an
+/// existing name returns that instance in whatever status it is in. Its details are still
+/// printed, except with `--print-url`, which prints nothing rather than a URL that doesn't work.
 fn write_instance_result(out: &mut dyn Write, inst: &Instance, json: bool, print_url: bool) -> anyhow::Result<()> {
+    let ready = inst.status == InstanceStatus::Ready;
     if print_url {
-        writeln!(out, "{}", inst.database_url)?;
+        if ready {
+            writeln!(out, "{}", inst.database_url)?;
+        }
     } else if json {
         writeln!(out, "{}", serde_json::to_string_pretty(inst)?)?;
     } else {
         write_instance(out, inst)?;
+    }
+    if !ready {
+        let error = inst.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default();
+        bail!("instance {:?} is {}, not ready{error}", inst.name, snake(&inst.status));
     }
     Ok(())
 }
@@ -390,6 +400,45 @@ mod tests {
         let mut out = Vec::new();
         table(&mut out, ["A", "BB"], &[["xyz".into(), String::new()]]).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "A    BB\nxyz\n");
+    }
+
+    #[test]
+    fn instance_results_fail_unless_ready() {
+        let mut inst = Instance {
+            name: "pr-1".into(),
+            status: InstanceStatus::Ready,
+            template_name: "app".into(),
+            template_id: Uuid::nil(),
+            origin_template_id: Uuid::nil(),
+            port: 6000,
+            database_url: "postgres://app:pw@host:6000/app".into(),
+            expires_at: None,
+            created_at: 0,
+            restart_attempts: 0,
+            error: None,
+        };
+        let run = |inst: &Instance, json: bool, print_url: bool| {
+            let mut out = Vec::new();
+            let res = write_instance_result(&mut out, inst, json, print_url);
+            (String::from_utf8(out).unwrap(), res.map_err(|e| e.to_string()))
+        };
+        assert_eq!(run(&inst, false, true), ("postgres://app:pw@host:6000/app\n".into(), Ok(())));
+
+        inst.status = InstanceStatus::Failed;
+        inst.error = Some("provision failed: boom".into());
+        let msg = r#"instance "pr-1" is failed, not ready: provision failed: boom"#.to_string();
+        // No URL for `$(pgzfs create --print-url)` to capture; the details still for a person.
+        assert_eq!(run(&inst, false, true), (String::new(), Err(msg.clone())));
+        let (text, res) = run(&inst, false, false);
+        assert!(text.contains("status    failed") && text.contains("error     provision failed: boom"), "{text}");
+        assert_eq!(res, Err(msg.clone()));
+        let (text, res) = run(&inst, true, false);
+        assert_eq!(serde_json::from_str::<Instance>(&text).unwrap().status, InstanceStatus::Failed);
+        assert_eq!(res, Err(msg));
+
+        inst.status = InstanceStatus::Stopped;
+        inst.error = None;
+        assert_eq!(run(&inst, false, true).1, Err(r#"instance "pr-1" is stopped, not ready"#.into()));
     }
 
     #[test]
