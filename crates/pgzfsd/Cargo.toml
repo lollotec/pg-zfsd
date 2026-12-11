@@ -4,6 +4,7 @@ description = "Single-host daemon that provisions PostgreSQL instances from ZFS 
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
+license.workspace = true
 
 [features]
 # End-to-end tests that need root and real PostgreSQL binaries (FakeZfs, or real ZFS with

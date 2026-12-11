@@ -110,3 +110,7 @@ changes to the code. To install a PostgreSQL version the way CI does (Debian or 
 ```bash
 sudo scripts/install-postgres.sh 18
 ```
+
+## License
+
+MIT; see [LICENSE](LICENSE).
