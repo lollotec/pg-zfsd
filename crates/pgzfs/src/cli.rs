@@ -7,7 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
-use pgzfs_types::{CreateInstanceRequest, ImportJob, Instance, InstanceStatus, JobStatus, RefreshMode, Template};
+use pgzfs_types::{
+    CreateInstanceRequest, ImportJob, ImportJobSummary, Instance, InstanceStatus, JobStatus, RefreshMode, Template,
+};
 use uuid::Uuid;
 
 use crate::client::{Client, Endpoint};
@@ -43,6 +45,8 @@ pub enum Command {
     },
     /// Show an import job and the tail of its log.
     Job { job_id: Uuid },
+    /// List import jobs, oldest first, or only those of one template name.
+    Jobs { template: Option<String> },
     /// List templates, or all versions of one.
     Templates { name: Option<String> },
     /// Provision an instance from the latest template.
@@ -176,6 +180,13 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> anyhow::Result<()> {
             }
             write_job(out, &job)?;
         }
+        Command::Jobs { template } => {
+            let list = client.import_jobs(template.as_deref()).await?;
+            if json {
+                return print_json(out, &list);
+            }
+            write_jobs(out, &list)?;
+        }
         Command::Templates { name } => {
             let list = client.templates(name.as_deref()).await?;
             if json {
@@ -304,6 +315,14 @@ fn write_templates(out: &mut dyn Write, list: &[Template]) -> anyhow::Result<()>
         })
         .collect();
     table(out, ["NAME", "ID", "STATUS", "LATEST", "INSTANCES", "CREATED"], &rows)
+}
+
+fn write_jobs(out: &mut dyn Write, list: &[ImportJobSummary]) -> anyhow::Result<()> {
+    let rows: Vec<[String; 5]> = list
+        .iter()
+        .map(|j| [j.job_id.to_string(), j.template_name.clone(), snake(&j.status), ago(j.started_at), j.source.clone()])
+        .collect();
+    table(out, ["JOB", "TEMPLATE", "STATUS", "STARTED", "SOURCE"], &rows)
 }
 
 fn write_job(out: &mut dyn Write, job: &ImportJob) -> anyhow::Result<()> {

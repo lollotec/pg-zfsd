@@ -90,6 +90,15 @@ impl Client {
         self.call(Method::GET, &format!("/v1/imports/{job_id}"), None::<&()>).await
     }
 
+    /// Import jobs, oldest first: all of them, or those of templates named `template`.
+    pub async fn import_jobs(&self, template: Option<&str>) -> Result<Vec<wire::ImportJobSummary>> {
+        let path = match template {
+            Some(t) => format!("/v1/templates/{}/imports", seg(t)),
+            None => "/v1/imports".into(),
+        };
+        self.call(Method::GET, &path, None::<&()>).await
+    }
+
     pub async fn templates(&self, name: Option<&str>) -> Result<Vec<wire::Template>> {
         let path = match name {
             Some(n) => format!("/v1/templates/{}", seg(n)),

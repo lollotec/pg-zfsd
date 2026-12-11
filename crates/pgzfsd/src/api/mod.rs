@@ -2,7 +2,8 @@
 //! requires a bearer token ([`auth`]).
 //!
 //! ```text
-//! POST   /v1/templates/{name}/imports   GET /v1/imports/{job_id}   GET /v1/templates[/{name}]
+//! POST   /v1/templates/{name}/imports   GET /v1/templates/{name}/imports
+//! GET    /v1/imports[/{job_id}]         GET /v1/templates[/{name}]
 //! POST   /v1/instances                  GET /v1/instances[/{name}]
 //! POST   /v1/instances/{name}/refresh   POST /v1/instances/{name}/extend
 //! DELETE /v1/instances/{name}           GET /healthz
@@ -71,7 +72,8 @@ pub fn routes<Z: Zfs + 'static>(app: Arc<App<Z>>) -> Router {
     Router::new()
         .route("/v1/templates", get(list_templates::<Z>))
         .route("/v1/templates/{name}", get(get_templates::<Z>))
-        .route("/v1/templates/{name}/imports", post(start_import::<Z>))
+        .route("/v1/templates/{name}/imports", post(start_import::<Z>).get(get_template_imports::<Z>))
+        .route("/v1/imports", get(list_imports::<Z>))
         .route("/v1/imports/{job_id}", get(get_import::<Z>))
         .route("/v1/instances", post(create_instance::<Z>).get(list_instances::<Z>))
         .route("/v1/instances/{name}", get(get_instance::<Z>).delete(destroy_instance::<Z>))

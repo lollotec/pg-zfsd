@@ -124,6 +124,40 @@ pub async fn get_import<Z: Zfs + 'static>(
     Ok(Json(job_to_wire(job, template_name)))
 }
 
+pub async fn list_imports<Z: Zfs + 'static>(State(app): S<Z>) -> Res<Json<Vec<wire::ImportJobSummary>>> {
+    Ok(Json(import_jobs(&app.daemon, None)?))
+}
+
+/// The import jobs of templates named `name`; 404 if there is no such template.
+pub async fn get_template_imports<Z: Zfs + 'static>(
+    State(app): S<Z>,
+    name: Result<Path<String>, PathRejection>,
+) -> Res<Json<Vec<wire::ImportJobSummary>>> {
+    let name = path(name)?;
+    crate::names::validate_name(&name)?;
+    if app.daemon.state.templates(Some(&name))?.is_empty() {
+        return Err(Error::NoTemplate(name).into());
+    }
+    Ok(Json(import_jobs(&app.daemon, Some(&name))?))
+}
+
+fn import_jobs<Z: Zfs>(d: &Daemon<Z>, template_name: Option<&str>) -> crate::Result<Vec<wire::ImportJobSummary>> {
+    Ok(d.state
+        .import_jobs(template_name)?
+        .into_iter()
+        .map(|(job, template_name)| wire::ImportJobSummary {
+            job_id: job.id,
+            template_id: job.template_id,
+            template_name,
+            source: job.source,
+            status: job.status,
+            error: job.error,
+            started_at: job.started_at,
+            finished_at: job.finished_at,
+        })
+        .collect())
+}
+
 fn job_to_wire(job: ImportJobRecord, template_name: String) -> wire::ImportJob {
     let log = std::fs::read_to_string(&job.log_path).unwrap_or_default();
     let lines: Vec<&str> = log.lines().collect();

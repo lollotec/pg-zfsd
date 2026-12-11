@@ -334,6 +334,19 @@ impl State {
             .optional()?)
     }
 
+    /// Import jobs with their template's name, oldest first; only those of templates named
+    /// `template_name` if given. Jobs go when their template is deleted.
+    pub fn import_jobs(&self, template_name: Option<&str>) -> Result<Vec<(ImportJobRecord, String)>> {
+        let conn = self.conn();
+        let cols = JOB_COLS.split(", ").map(|c| format!("j.{c}")).collect::<Vec<_>>().join(", ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {cols}, t.name FROM import_jobs j JOIN templates t ON t.id = j.template_id
+             WHERE ?1 IS NULL OR t.name = ?1 ORDER BY j.started_at, j.id"
+        ))?;
+        let rows = stmt.query_map([template_name], |r| Ok((job_from_row(r)?, r.get(8)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     // ---- instances ------------------------------------------------------------------------
 
     /// The provision transaction (DESIGN.md §4): check limits and the name, resolve the head of
