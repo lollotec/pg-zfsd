@@ -150,16 +150,20 @@ pub fn status_of(e: &Error) -> (StatusCode, &'static str) {
 pub struct Listeners {
     pub unix: tokio::net::UnixListener,
     pub unix_path: PathBuf,
-    pub tcp: Option<tokio::net::TcpListener>,
+    /// One per `listen.tcp` address, in order.
+    pub tcp: Vec<tokio::net::TcpListener>,
 }
 
 /// Bind the configured listeners.
 pub async fn bind(cfg: &Config) -> Result<Listeners> {
     let unix = bind_unix(&cfg.listen.unix, cfg.listen.unix_group.as_deref())?;
-    let tcp = match cfg.listen.tcp {
-        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
-        None => None,
-    };
+    let mut tcp = Vec::with_capacity(cfg.listen.tcp.len());
+    for &addr in &cfg.listen.tcp {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("binding TCP listener {addr}: {e}"))))?;
+        tcp.push(listener);
+    }
     Ok(Listeners { unix, unix_path: cfg.listen.unix.clone(), tcp })
 }
 
@@ -221,11 +225,16 @@ pub async fn serve<Z: Zfs + 'static>(
     servers.spawn(async move {
         axum::serve(listeners.unix, unix_router).with_graceful_shutdown(stop.cancelled_owned()).await
     });
-    if let Some(tcp) = listeners.tcp {
-        tracing::info!(addr = %tcp.local_addr()?, "API listening on TCP (bearer token required)");
+    if !listeners.tcp.is_empty() {
         let tcp_router = router(Arc::clone(&app), Some(Tokens::from_hex(&daemon.cfg.auth.token_sha256)));
-        let stop = shutdown.clone();
-        servers.spawn(async move { axum::serve(tcp, tcp_router).with_graceful_shutdown(stop.cancelled_owned()).await });
+        for tcp in listeners.tcp {
+            tracing::info!(addr = %tcp.local_addr()?, "API listening on TCP (bearer token required)");
+            let tcp_router = tcp_router.clone();
+            let stop = shutdown.clone();
+            servers.spawn(
+                async move { axum::serve(tcp, tcp_router).with_graceful_shutdown(stop.cancelled_owned()).await },
+            );
+        }
     }
     let mut result = Ok(());
     while let Some(joined) = servers.join_next().await {

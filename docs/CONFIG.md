@@ -162,11 +162,13 @@ and `ident_file` are always set by the daemon and cannot be overridden here.
 |---|---|---|
 | `[listen]` `unix` | `/run/pgzfsd/api.sock` | API socket path |
 | `[listen]` `unix_group` | optional | Group owning the socket (mode 0660); its members may use the API. Without one the socket is mode 0600, root only. An unknown group is a startup error |
-| `[listen]` `tcp` | optional | TCP listener address, e.g. `127.0.0.1:7432`. Requires at least one `auth.token_sha256` |
-| `[auth]` `token_sha256` | `[]` | Bearer tokens accepted on the TCP listener, as SHA-256 hex digests (64 hex characters each) |
+| `[listen]` `tcp` | none | TCP addresses to serve the API on: one, e.g. `"127.0.0.1:7432"`, or a list, e.g. `["127.0.0.1:7432", "[::1]:7432"]`. Each must be an IP address and port (no host names), listed once. Unless empty, requires at least one `auth.token_sha256`. Any address that cannot be bound is a startup error |
+| `[auth]` `token_sha256` | `[]` | Bearer tokens accepted on the TCP listeners, as SHA-256 hex digests (64 hex characters each) |
 
-The API's responses contain database passwords, so keep the TCP listener on loopback or a trusted
-network, or put a TLS-terminating proxy in front. The `[listen]` settings have no effect on the
+The API's responses contain database passwords, so keep the TCP listeners on loopback or a trusted
+network, or put a TLS-terminating proxy in front. On Linux, an IPv6 wildcard such as `[::]:7432`
+normally accepts IPv4 connections too (unless `net.ipv6.bindv6only` is set), so listing it
+alongside `0.0.0.0` on the same port fails to bind. The `[listen]` settings have no effect on the
 Postgres instances or on `DATABASE_URL`.
 
 Tokens are stored as digests, so the config file holds no usable secret. To make one:
@@ -190,4 +192,5 @@ When the file is loaded, the daemon (and `--check-config`) refuses it if:
 - an `hba_allowed_cidrs` entry is not a valid CIDR;
 - a `template_extensions` entry has characters other than letters, digits, `_` and `-`;
 - `max_concurrent_provisions` is 0;
-- `listen.tcp` is set without any `auth.token_sha256`, or a digest is not 64 hex characters.
+- `listen.tcp` lists an address that is not an IP address and port, or lists one twice;
+- `listen.tcp` lists any address without any `auth.token_sha256`, or a digest is not 64 hex characters.
