@@ -75,6 +75,10 @@ pgzfs refresh <name>                        # onto the newest template; same URL
 pgzfs rm <name>
 ```
 
+`pgzfs create --name <name>` is idempotent: if the instance exists it is returned as is, and
+concurrent creates of one name provision it once and all wait for it. `create` and `refresh` exit
+non-zero unless the instance is `ready`; `--print-url` then prints nothing.
+
 Users in the socket's group (`listen.unix_group`) may use the API. Configuration is described in
 [docs/CONFIG.md](docs/CONFIG.md); see also `packaging/pgzfsd.service` and `packaging/pgzfsd.sysusers`.
 

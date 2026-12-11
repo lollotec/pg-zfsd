@@ -5,9 +5,9 @@
 //! happen in one transaction, so GC can never remove a template from under a provision.
 //!
 //! Provisioning a named instance is idempotent: if an instance of that name already exists, its
-//! details are returned (with `created: false`) and nothing else is done. The check is made under
-//! the instance lock, so a concurrent provision of the same name is waited for, not reported
-//! half-done.
+//! details are returned (with `created: false`) and nothing else is done. The lock is held from
+//! that check to the end of the provision, so a concurrent provision of the same name waits for
+//! this one to finish and then returns its instance, whatever its own request's other fields say.
 
 use pgzfs_types::{CreateInstanceRequest, InstanceStatus};
 use uuid::Uuid;
@@ -30,15 +30,21 @@ pub struct Provisioned {
 
 impl<Z: Zfs> Daemon<Z> {
     pub async fn provision(&self, req: &CreateInstanceRequest) -> Result<Provisioned> {
-        // An existing named instance is returned before the template is resolved or a provision
-        // slot taken: the request's other fields don't matter for it.
-        if let Some(name) = &req.name {
-            names::validate_name(name)?;
-            let _lock = self.instance_locks.lock(name).await;
-            if let Some(existing) = self.existing(name)? {
-                return Ok(existing);
+        // A named create holds the name's lock throughout. An existing instance is returned before
+        // the template is resolved or a provision slot taken (the request's other fields don't
+        // matter for it), and a concurrent create of the same name waits here until this one has
+        // finished, then finds its instance.
+        let named = match &req.name {
+            Some(name) => {
+                names::validate_name(name)?;
+                let lock = self.instance_locks.lock(name).await;
+                if let Some(existing) = self.existing(name)? {
+                    return Ok(existing);
+                }
+                Some((name.clone(), lock))
             }
-        }
+            None => None,
+        };
         let template_name = req
             .template
             .clone()
@@ -55,30 +61,39 @@ impl<Z: Zfs> Daemon<Z> {
             max_instances: self.cfg.max_instances,
             port_usable: &port_usable,
         };
-
-        for attempt in 1..=NAME_ATTEMPTS {
-            let name = req.name.clone().unwrap_or_else(|| names::generate_instance_name(&template_name));
-            let _lock = self.instance_locks.lock(&name).await;
+        let new_instance = |name: String| {
             let now = self.now();
-            let new = NewInstance {
+            NewInstance {
                 id: Uuid::new_v4(),
-                name: name.clone(),
+                name,
                 template_name: template_name.clone(),
                 password: names::generate_password(),
                 expires_at: ttl.map(|t| now.saturating_add(t as i64)),
                 created_at: now,
+            }
+        };
+
+        if let Some((name, _lock)) = named {
+            // We have held the lock since finding no such instance, so the insert can't collide.
+            let inst = self.state.create_instance(&new_instance(name), &limits)?;
+            return self.finish_provision(inst).await;
+        }
+        let mut collision = None;
+        for _ in 0..NAME_ATTEMPTS {
+            let name = names::generate_instance_name(&template_name);
+            // Never wait for a generated name's lock while holding a provision slot: a named
+            // create can hold its name's lock while it waits for a slot. A held name is taken.
+            let Some(_lock) = self.instance_locks.try_lock(&name) else {
+                collision = Some(Error::InstanceExists(name));
+                continue;
             };
-            match self.state.create_instance(&new, &limits) {
+            match self.state.create_instance(&new_instance(name), &limits) {
                 Ok(inst) => return self.finish_provision(inst).await,
-                // Created by someone else since the check above; we hold its lock now.
-                Err(Error::InstanceExists(_)) if req.name.is_some() => {
-                    return self.existing(&name)?.ok_or_else(|| Error::State(format!("instance {name:?} vanished")))
-                }
-                Err(Error::InstanceExists(_)) if attempt < NAME_ATTEMPTS => continue,
+                Err(e @ Error::InstanceExists(_)) => collision = Some(e),
                 Err(e) => return Err(e),
             }
         }
-        unreachable!("the last attempt returns")
+        Err(collision.expect("NAME_ATTEMPTS > 0"))
     }
 
     /// The instance named `name`, if it exists, as an already-provisioned result. The caller

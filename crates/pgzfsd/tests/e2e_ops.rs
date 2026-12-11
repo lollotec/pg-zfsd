@@ -211,6 +211,60 @@ async fn provision_failures_ports_and_concurrency() {
     env.assert_no_servers();
 }
 
+/// Concurrent creates of one name all wait for the one that provisions it and get its instance,
+/// even when they queue behind other provisions for a slot, ask for a template that doesn't exist,
+/// or the first one's instance takes the last of `max_instances`.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_creates_of_one_name_provision_it_once() {
+    let env = Env::new(18100, "max_concurrent_provisions = 1", "").await;
+    let d = env.d();
+    env.make_dump("v2.dump", SHOP_V2).await;
+    env.import("app", "v2.dump").await.unwrap();
+    for name in ["a", "b", "c"] {
+        d.provision(&req(Some(name))).await.unwrap();
+    }
+    // An unrelated provision holds the only slot (its row is the 4th of max_instances = 5).
+    Faults::set(&env.faults.pause_after_clone, true);
+    let blocker = tokio::spawn({
+        let d = Arc::clone(d);
+        async move { d.provision(&req(Some("blocker"))).await }
+    });
+    env.faults.clone_paused.notified().await;
+    Faults::set(&env.faults.pause_after_clone, false);
+
+    let create = |r: CreateInstanceRequest| {
+        let d = Arc::clone(d);
+        tokio::spawn(async move { d.provision(&r).await })
+    };
+    let first = create(req(Some("z")));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await; // `first` is waiting for the slot
+    let others = [
+        create(req(Some("z"))),
+        create(CreateInstanceRequest { template: Some("nope".into()), ttl_secs: Some(60), ..req(Some("z")) }),
+        create(req(Some("z"))),
+    ];
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(others.iter().all(|t| !t.is_finished()), "all wait for the first create");
+    blocker.abort();
+    let _ = blocker.await;
+
+    let first = first.await.unwrap().unwrap();
+    assert!(first.created);
+    assert_eq!(first.instance.status, InstanceStatus::Ready);
+    for other in others {
+        let other = other.await.unwrap().unwrap();
+        assert!(!other.created);
+        assert_eq!((other.database_url, other.instance.status), (first.database_url.clone(), InstanceStatus::Ready));
+    }
+    assert_eq!(count_items(&connect(&first.database_url).await.unwrap()).await, 7);
+
+    for inst in d.state.instances().unwrap() {
+        d.destroy(&inst.name).await.unwrap();
+    }
+    assert!(env.datasets("instances").await.is_empty());
+    env.assert_no_servers();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_start_leaves_nothing_behind() {
     // An instance setting Postgres rejects: import works (it has its own settings), provision
