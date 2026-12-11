@@ -6,6 +6,7 @@ members = ["crates/pgzfs-types", "crates/pgzfsd", "crates/pgzfs"]
 version = "0.1.0"
 edition = "2021"
 repository = "https://github.com/lollotec/pg-zfsd"
+license = "MIT"
 
 [workspace.dependencies]
 pgzfs-types = { path = "crates/pgzfs-types" }

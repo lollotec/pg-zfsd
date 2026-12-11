@@ -105,7 +105,7 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ZfsBackend {
-    /// The `zfs` command (milestone M5). (A struct variant, so unknown keys are rejected.)
+    /// The `zfs` command. (A struct variant, so unknown keys are rejected.)
     Cli {},
     /// Plain directories under `root` standing in for datasets: no copy-on-write, so clones
     /// cost a full copy. For development and tests only. `root` must be empty, missing, or an

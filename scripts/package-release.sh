@@ -28,7 +28,7 @@ install -d "$root/bin" "$root/packaging" "$root/docs"
 install -m 0755 target/release/pgzfsd target/release/pgzfs "$root/bin/"
 install -m 0644 packaging/* "$root/packaging/"
 install -m 0644 docs/*.md "$root/docs/"
-install -m 0644 README.md "$root/"
+install -m 0644 README.md LICENSE "$root/"
 
 mkdir -p dist
 archive="dist/$name.tar.gz"

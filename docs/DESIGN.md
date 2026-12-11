@@ -46,7 +46,7 @@ Typical consumers are Rails apps and CI jobs that want a fresh `DATABASE_URL`.
 <pool>/pgzfsd/templates/<template_id>   readonly=on once ready
     └─ @ready                         the snapshot every clone is taken from
 <pool>/pgzfsd/instances/<instance>    zfs clone of templates/<tid>@ready; refquota=<per-instance quota>
-<pool>/pgzfsd/staging                 uploaded dump files (later milestone)
+<pool>/pgzfsd/staging                 uploaded dump files (planned; not created yet)
 ```
 
 Inside each dataset's mountpoint:
@@ -85,7 +85,7 @@ A contract test suite (`tests/zfs_contract.rs`) asserts these semantics for any 
 
 All operations are idempotent and run under a per-instance async mutex (or per template name, for imports). A global semaphore caps concurrent provisions, and imports run one at a time by default.
 
-Operations are **not cancel-safe**: if a `provision` or `destroy` future is dropped part-way, it stops at an await, releases its lock, and leaves a half-done row for reconciliation. The HTTP handlers (M4) therefore run each operation in a spawned task rather than in the request future, so a client disconnecting can't abort it.
+Operations are **not cancel-safe**: if a `provision` or `destroy` future is dropped part-way, it stops at an await, releases its lock, and leaves a half-done row for reconciliation. The HTTP handlers therefore run each operation in a spawned task rather than in the request future, so a client disconnecting can't abort it.
 
 ### Import (async job)
 1. Validate the name and canonicalize the dump path. In one transaction, insert the `templates` row (status `importing`) and its `import_jobs` row. The job then runs in the background, one import at a time overall and per template name; it logs to `state_dir/logs/import-<job>.log`.
@@ -106,7 +106,7 @@ Operations are **not cancel-safe**: if a `provision` or `destroy` future is drop
 11. In one SQLite transaction, set status to `ready`, upsert `template_heads` and mark the job succeeded. This is the atomic flip of "latest".
 12. On any failure: stop Postgres, append its log to the job log, `zfs destroy -r` the dataset, and mark the template and job `failed` with the error.
 
-The source is a server-local path. It is **canonicalized** (symlinks and `..` resolved) before checking that it sits under the configured `import_dir`. The canonical path is passed to `pg_restore` as a file argument. Stdin is not an option, because `pg_restore -j` needs a regular file or directory, and directory-format (`-Fd`) dumps can't be streamed. `import_dir` must therefore be readable by `os_user` and writable only by trusted users, since the path is checked before it is used. Streaming HTTP upload comes in a later milestone: uploads land in the `staging` dataset and are restored from there.
+The source is a server-local path. It is **canonicalized** (symlinks and `..` resolved) before checking that it sits under the configured `import_dir`. The canonical path is passed to `pg_restore` as a file argument. Stdin is not an option, because `pg_restore -j` needs a regular file or directory, and directory-format (`-Fd`) dumps can't be streamed. `import_dir` must therefore be readable by `os_user` and writable only by trusted users, since the path is checked before it is used. Streaming HTTP upload is planned: uploads would land in the `staging` dataset and be restored from there.
 
 ### Provision (synchronous, seconds)
 1. Pick the name (or generate `<template>-<6 random chars>`, retrying on a collision) and **take the instance lock before inserting the row**, so nothing can act on the row between its insert and the clone. Generate a password: 32 alphanumeric characters from a cryptographically secure RNG.
@@ -262,7 +262,7 @@ scripts/zfs-integration.sh real-ZFS test run on a throwaway file-backed pool
 docs/DESIGN.md
 ```
 
-**Crates.** In use: `tokio`, `tokio-util` (task tracking, cancellation), `axum` (API server), `hyper`, `hyper-util` and `http-body-util` (CLI client), `sha2` (token digests), `rusqlite` (with bundled SQLite), `tokio-postgres`, `postgres-protocol` (SCRAM verifiers), `nix`, `rand`, `serde`, `toml`, `clap`, `tracing`, `uuid`, `thiserror` and `anyhow`, with `tempfile` for tests. The rest are candidates; check current versions and maintenance status when each milestone adds them.
+**Crates.** In use: `tokio`, `tokio-util` (task tracking, cancellation), `axum` (API server), `hyper`, `hyper-util` and `http-body-util` (CLI client), `sha2` (token digests), `rusqlite` (with bundled SQLite), `tokio-postgres`, `postgres-protocol` (SCRAM verifiers), `nix`, `rand`, `serde`, `toml`, `clap`, `tracing`, `uuid`, `thiserror` and `anyhow`, with `tempfile` for tests.
 
 | Purpose | Crate |
 |---|---|
@@ -279,13 +279,13 @@ docs/DESIGN.md
 
 The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI's output is stable with `-H -p`, and the trait keeps everything testable.
 
-## 9. Milestones
+## 9. Status
 
-- **M1 (done).** Workspace, config, the `Zfs` trait with `FakeZfs` (including the "dataset is busy" check), `pg::cluster` (initdb, start, stop with escalation and straggler sweep, liveness, superuser connect, dump check and restore, run-as-user), and the SQLite state layer (foreign keys enforced, migrations via `user_version`, and the import, provision, refresh and GC transactions).
-- **M2 (done).** Import, provision and destroy with `FakeZfs` and real PG16, plus the shared `clone_and_start` routine. The `Daemon` context (`src/daemon.rs`) holds config, backends, state and locks; operations are methods on it.
-- **M3 (done).** Refresh in both modes (validated before anything is destroyed), template GC with the clones cross-check, the TTL reaper and `extend`, startup reconciliation (including orphans, leftover import tools and unmounted datasets), and the supervisor with backoff, cap and stability reset; `Daemon::recover` and `Daemon::spawn_background` for the binary to call (M4).
-- **M4 (done).** HTTP API (operations in tracked tasks, stable error codes, body limit), bearer-token auth on TCP, the socket's group and mode, the `pgzfs` client library and CLI, the daemon binary (state-dir lock, recover, readiness notification, graceful shutdown), the `fake` ZFS backend for running the binaries without ZFS, and the systemd unit (`Type=notify`, stop timeout) with a sysusers snippet.
-- **M5 (done).** `CliZfs` (§2) and the mount checks it calls for. The backend contract suite, which passes against FakeZfs. A real-ZFS mode for the end-to-end tests and a script that runs it on a throwaway pool (§10). Installation documentation in the README. The development container has no ZFS; the real-ZFS run passes on a GitHub-hosted Ubuntu 24.04 runner (the `zfs-integration` workflow).
+Everything in §1–§8 is implemented: import, provision, refresh in both modes, destroy, template GC, the TTL reaper, startup reconciliation, the supervisor, the HTTP API with the `pgzfs` CLI, both ZFS backends and the systemd packaging. The verification in §10 passes on PostgreSQL 18 and 19, against FakeZfs and against real OpenZFS on Ubuntu 24.04.
+
+Planned, not implemented:
+- Streaming dump upload over HTTP into the `staging` dataset (§4, Import).
+- Native TLS on the TCP listener (§6, Transport security).
 
 ## 10. Verification
 

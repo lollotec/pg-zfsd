@@ -55,6 +55,7 @@
             install -Dm0644 ${./packaging/pgzfsd.sysusers} $out/lib/sysusers.d/pgzfsd.conf
             install -Dm0644 ${./packaging/config.example.toml} $out/share/doc/pg-zfsd/config.example.toml
             install -Dm0644 ${./packaging/pgzfsd.service} $out/share/doc/pg-zfsd/pgzfsd.service
+            install -Dm0644 ${./LICENSE} $out/share/doc/pg-zfsd/LICENSE
           '';
 
           meta = {
@@ -62,6 +63,7 @@
             homepage = "https://github.com/lollotec/pg-zfsd";
             platforms = pkgs.lib.platforms.linux;
             mainProgram = "pgzfs";
+            license = pkgs.lib.licenses.mit;
           };
         };
     in
@@ -80,6 +82,7 @@
           packages = [
             (toolchainFor pkgs)
             pkgs.postgresql_18
+            pkgs.gh
           ];
           # The e2e tests look for PostgreSQL binaries here (see README).
           shellHook = ''
