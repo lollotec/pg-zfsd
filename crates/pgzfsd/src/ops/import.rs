@@ -3,7 +3,7 @@
 //! create dataset → prepare → read the dump's TOC (fail fast; check extensions) → initdb →
 //! socket-only start → app role and database → restore in three passes (schemas as the app role,
 //! the dump's extensions as superuser, then the rest as the app role; see [`crate::pg::toc`]) →
-//! post-restore SQL → ANALYZE → CHECKPOINT → clean stop (verified with `pg_controldata`) →
+//! post-restore SQL → VACUUM (FREEZE, ANALYZE) → CHECKPOINT → clean stop (verified with `pg_controldata`) →
 //! snapshot `@ready` → `readonly=on` → one transaction: status `ready` plus the
 //! `template_heads` flip. Any failure stops the server, destroys the dataset, and marks
 //! the template and its job failed.
@@ -244,8 +244,18 @@ impl<Z: Zfs + 'static> Daemon<Z> {
                 .map_err(|e| Error::Postgres(format!("{}: {}", file.display(), Error::from(e))))?;
         }
 
-        log.line("analyze and checkpoint");
-        db.batch_execute("ANALYZE").await?;
+        // Freeze, not just analyze: clones then start with every page hinted, all-visible and
+        // all-frozen, and with no inserts owed an autovacuum (statistics survive the clean stop).
+        // Otherwise each clone's first autovacuum, or on PostgreSQL 19 its first reads, rewrite
+        // nearly every heap page and diverge from the snapshot (DESIGN.md §4 Import, step 9).
+        log.line("vacuum freeze, analyze and checkpoint");
+        // The restore and hooks committed asynchronously (synchronous_commit=off). Until the WAL
+        // writer flushes a commit record, its tuples can't be hinted, and VACUUM freezes their
+        // pages without marking them all-visible. Flush now: a synchronous commit of a
+        // transaction that writes WAL (an empty one wouldn't flush) flushes everything before it.
+        db.batch_execute("SET synchronous_commit = on; SELECT pg_logical_emit_message(true, 'pgzfsd', 'flush')")
+            .await?;
+        db.batch_execute("VACUUM (FREEZE, ANALYZE)").await?;
         drop(db);
         superuser.batch_execute("CHECKPOINT").await?;
         drop(superuser);

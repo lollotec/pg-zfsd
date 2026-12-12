@@ -48,6 +48,22 @@ async fn import_provision_destroy_lifecycle() {
     let row = ca.query_one("SELECT current_user::text, length(digest('x', 'sha256'))", &[]).await.unwrap();
     assert_eq!((row.get::<_, String>(0), row.get::<_, i32>(1)), ("app".into(), 32));
     assert_eq!(count_items(&ca).await, 5);
+    // The template was frozen before its snapshot: every heap page is all-frozen, and no table is
+    // owed an insert-driven autovacuum, so a fresh clone doesn't rewrite the template's pages.
+    let unfrozen: Vec<String> = ca
+        .query(
+            "SELECT format('%s: relpages %s relallfrozen %s n_ins_since_vacuum %s last_vacuum %s', \
+                    c.relname, c.relpages, c.relallfrozen, s.n_ins_since_vacuum, s.last_vacuum) \
+             FROM pg_class c JOIN pg_stat_user_tables s ON s.relid = c.oid \
+             WHERE c.relallfrozen < c.relpages OR s.n_ins_since_vacuum > 0 OR s.last_vacuum IS NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(unfrozen.is_empty(), "tables in the template not frozen by import: {unfrozen:?}");
     ca.execute("INSERT INTO items (name) VALUES ('only in a')", &[]).await.unwrap();
 
     // The password was stored as a SCRAM verifier, and only the right one works.
