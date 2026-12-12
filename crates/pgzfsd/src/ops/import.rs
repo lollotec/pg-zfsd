@@ -249,7 +249,12 @@ impl<Z: Zfs + 'static> Daemon<Z> {
         // Otherwise each clone's first autovacuum, or on PostgreSQL 19 its first reads, rewrite
         // nearly every heap page and diverge from the snapshot (DESIGN.md §4 Import, step 9).
         log.line("vacuum freeze, analyze and checkpoint");
-        wait_for_restore_backends(&db).await?;
+        // The restore and hooks committed asynchronously (synchronous_commit=off). Until the WAL
+        // writer flushes a commit record, its tuples can't be hinted, and VACUUM freezes their
+        // pages without marking them all-visible. Flush now: a synchronous commit of a
+        // transaction that writes WAL (an empty one wouldn't flush) flushes everything before it.
+        db.batch_execute("SET synchronous_commit = on; SELECT pg_logical_emit_message(true, 'pgzfsd', 'flush')")
+            .await?;
         db.batch_execute("VACUUM (FREEZE, ANALYZE)").await?;
         drop(db);
         superuser.batch_execute("CHECKPOINT").await?;
@@ -307,20 +312,4 @@ impl<Z: Zfs + 'static> Daemon<Z> {
             Err(e) => job.log.line(&format!("destroying {} failed: {e}", job.dataset)),
         }
     }
-}
-
-/// Wait (up to 30 s) for `pg_restore`'s server backends in the app database to exit. A backend
-/// that is still exiting can flush its insert counts after the vacuum reset them, and every clone
-/// would then start owing that table an autovacuum.
-async fn wait_for_restore_backends(db: &tokio_postgres::Client) -> Result<()> {
-    const SQL: &str = "SELECT count(*) FROM pg_stat_activity \
-                       WHERE datname = current_database() AND pid <> pg_backend_pid()";
-    for _ in 0..300 {
-        let others: i64 = db.query_one(SQL, &[]).await?.get(0);
-        if others == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Ok(())
 }
