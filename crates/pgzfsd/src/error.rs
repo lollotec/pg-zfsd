@@ -4,7 +4,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("invalid name {0:?}: must match ^[a-z][a-z0-9-]{{0,39}}$")]
+    #[error("invalid name {0:?}: must match ^[a-z][a-z0-9_-]{{0,39}}$")]
     InvalidName(String),
     #[error("import path {0:?} is outside the configured import_dir")]
     ImportPathOutsideRoot(PathBuf),

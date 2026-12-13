@@ -102,6 +102,11 @@ async fn lifecycle_through_the_cli() {
     // Creating it again is idempotent: the same instance, same URL.
     assert_eq!(cli(sock, &["create", "--name", "a", "--print-url"]).await.unwrap().trim(), url);
     assert!(cli_err(sock, &["create", "--name", "Bad"]).await.contains("invalid_name"));
+    assert!(cli_err(sock, &["create", "--name", "_a"]).await.contains("invalid_name"));
+    // Underscores and dashes are allowed after the first character.
+    let other = cli(sock, &["create", "--name", "a_b-c", "--print-url"]).await.unwrap();
+    assert_eq!(count_items(&connect(other.trim()).await.unwrap()).await, 7);
+    assert_eq!(cli(sock, &["rm", "a_b-c"]).await.unwrap(), "destroyed a_b-c\n");
     assert!(cli_err(sock, &["create", "--template", "nope"]).await.contains("no_template"));
 
     let ls = cli(sock, &["ls"]).await.unwrap();

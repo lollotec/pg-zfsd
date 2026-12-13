@@ -186,7 +186,7 @@ When the file is loaded, the daemon (and `--check-config`) refuses it if:
 - a key is unknown, or a required key is missing;
 - `pg_major` is below 18;
 - `port_range.start` is greater than `port_range.end`;
-- `default_template` is not a valid template name (`^[a-z][a-z0-9-]{0,39}$`);
+- `default_template` is not a valid template name (`^[a-z][a-z0-9_-]{0,39}$`);
 - `import_dir` is inside `state_dir`;
 - `app_role` or `app_database` is not a plain identifier, or is `postgres`;
 - an `hba_allowed_cidrs` entry is not a valid CIDR;

@@ -77,6 +77,9 @@ pgzfs refresh <name>                        # onto the newest template; same URL
 pgzfs rm <name>
 ```
 
+Instance and template names start with a lowercase letter, followed by up to 39 lowercase
+letters, digits, underscores or dashes (`^[a-z][a-z0-9_-]{0,39}$`).
+
 `pgzfs create --name <name>` is idempotent: if the instance exists it is returned as is, and
 concurrent creates of one name provision it once and all wait for it. `create` and `refresh` exit
 non-zero unless the instance is `ready`; `--print-url` then prints nothing.
