@@ -1,0 +1,7 @@
+[Unit]
+Description=pg-zfsd: PostgreSQL instances
+Documentation=https://github.com/lollotec/pg-zfsd
+# Each instance runs in its own pgzfsd-instance-<name>.scope here, with the limits of
+# [resources.instance]. [resources.all_instances] caps them together: pgzfsd applies it to this
+# slice at startup (systemctl set-property --runtime), so set limits there rather than here.
+After=zfs-mount.service

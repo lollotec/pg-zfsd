@@ -10,7 +10,9 @@
 //!   and retries with backoff and a cap like any other restart. Reconciliation itself starts
 //!   nothing, so the API comes up without waiting for every instance after a host reboot, and
 //!   a single failed start (a port briefly taken, a slow recovery) is retried rather than
-//!   final
+//!   final. With instance scopes, an adopted server outside its scope is reported as
+//!   `unconfined`: moving a running process tree into a new scope is not worth it for what is
+//!   an upgrade one-off, and `pgzfs restart` confines it
 //! - tagged datasets without a row are orphans: reported, and with `orphan_policy = "destroy"`
 //!   destroyed (instances first, then templates), except when state has no rows at all, which
 //!   more likely means the wrong `state_dir` than a world of orphans. Untagged datasets are
@@ -25,6 +27,7 @@ use crate::config::OrphanPolicy;
 use crate::daemon::Daemon;
 use crate::ops::clone_start::OwnDataset;
 use crate::pg::cluster::StopMode;
+use crate::resources;
 use crate::state::{Desired, InstanceRecord};
 use crate::zfs::{props, DatasetInfo, Zfs};
 use crate::{Error, Result};
@@ -41,6 +44,9 @@ pub struct ReconcileReport {
     pub refreshes_redone: Vec<String>,
     /// Servers found running and kept.
     pub adopted: Vec<String>,
+    /// Adopted servers running outside their scope (started before `[resources] enforcement`
+    /// was `systemd`), so without limits until restarted.
+    pub unconfined: Vec<String>,
     /// Not running but should be: left to the supervisor to start.
     pub to_supervisor: Vec<String>,
     pub lost: Vec<String>,
@@ -143,13 +149,24 @@ impl<Z: Zfs> Daemon<Z> {
                         return Ok(());
                     }
                     OwnDataset::Present { mountpoint: Some(mp), mounted: true } => {
-                        self.cluster_at(&mp).running_pid()?.is_some()
+                        self.cluster_at(&mp).running_pid()?
                     }
-                    OwnDataset::Present { .. } => false,
+                    OwnDataset::Present { .. } => None,
                 };
-                if alive {
+                if let Some(pid) = alive {
                     tracing::info!(instance = %name, "adopting running server");
                     report.adopted.push(name.clone());
+                    if let Some(scope) = self.instance_scope(name) {
+                        let unit = resources::unit_of(pid);
+                        if unit.as_deref() != Some(scope.unit.as_str()) {
+                            tracing::warn!(
+                                instance = %name,
+                                unit = unit.as_deref().unwrap_or("unknown"),
+                                "server runs outside its scope, without limits; `pgzfs restart` confines it"
+                            );
+                            report.unconfined.push(name.clone());
+                        }
+                    }
                 } else if inst.desired == Desired::Running {
                     self.state.transition(name, &[InstanceStatus::Stopped], InstanceStatus::Ready, None)?;
                     self.hand_over(name);

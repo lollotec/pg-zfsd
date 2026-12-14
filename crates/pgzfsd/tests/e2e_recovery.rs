@@ -704,3 +704,115 @@ async fn restart_applies_settings_keeps_data_and_recovers() {
     }
     env.assert_no_servers();
 }
+
+/// A file of `pid`'s cgroup (cgroup v2), trimmed.
+fn cgroup_file(pid: u32, file: &str) -> String {
+    let cgroups = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let path = cgroups.lines().find_map(|l| l.strip_prefix("0::")).expect("a cgroup v2 line");
+    std::fs::read_to_string(format!("/sys/fs/cgroup{path}/{file}")).unwrap().trim().to_owned()
+}
+
+fn oom_score_adj(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).unwrap().trim().to_owned()
+}
+
+/// With `[resources] enforcement = "systemd"` (needs systemd as PID 1 and cgroup v2, as on the
+/// CI runners): servers start in their own scope with the configured limits; an OOM kill takes a
+/// backend and the instance stays up; scopes survive a daemon restart; a server started before
+/// enforcement is adopted as unconfined, and `restart` confines it.
+#[tokio::test(flavor = "multi_thread")]
+async fn instances_run_in_scopes_with_limits() {
+    let profile = "[instance_profile]\nshared_buffers = \"16MB\"\nmax_connections = \"20\"\nfsync = \"off\"\n";
+    let mut env = Env::new(18400, "restart_backoff_base_ms = 100", profile).await;
+    env.make_dump("seven.dump", SHOP_V2).await;
+    env.import("app", "seven.dump").await.unwrap();
+    let legacy = env.d().provision(&req(Some("scopetest-legacy"))).await.unwrap();
+    let legacy_pid = env.cluster_of("scopetest-legacy").await.running_pid().unwrap().unwrap();
+    assert_ne!(pgzfsd::resources::unit_of(legacy_pid).as_deref(), Some("pgzfsd-instance-scopetest-legacy.scope"));
+
+    // Turn enforcement on. The server started without it is adopted, and reported unconfined.
+    let resources = "[resources]\nenforcement = \"systemd\"\n\
+                     [resources.instance]\nmemory_max = \"192M\"\ncpu_quota = \"150%\"\ntasks_max = 200\n\
+                     [resources.all_instances]\ntasks_max = 1000000\n";
+    env.edit_config(profile, &format!("{profile}{resources}"));
+    env.restart().await;
+    let d = Arc::clone(env.d());
+    assert!(d.systemd.is_some());
+    let report = d.recover().await.unwrap();
+    assert_eq!((report.adopted, report.unconfined), (vec![legacy.instance.name.clone()], vec![legacy.instance.name]));
+
+    // A new instance runs in its scope, in the instances slice, with its limits.
+    let a = d.provision(&req(Some("scopetest-a"))).await.unwrap();
+    let pid = env.cluster_of("scopetest-a").await.running_pid().unwrap().unwrap();
+    assert_eq!(pgzfsd::resources::unit_of(pid).as_deref(), Some("pgzfsd-instance-scopetest-a.scope"));
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    assert!(cgroup.contains("/pgzfsd.slice/pgzfsd-instances.slice/pgzfsd-instance-scopetest-a.scope"), "{cgroup}");
+    assert_eq!(cgroup_file(pid, "memory.max"), (192u64 << 20).to_string());
+    assert_eq!(cgroup_file(pid, "memory.swap.max"), "0");
+    assert_eq!(cgroup_file(pid, "pids.max"), "200");
+    assert_eq!(cgroup_file(pid, "cpu.max"), "150000 100000");
+    assert_eq!(
+        std::fs::read_to_string("/sys/fs/cgroup/pgzfsd.slice/pgzfsd-instances.slice/pids.max").unwrap().trim(),
+        "1000000"
+    );
+    // The server runs as postgres, with no supplementary groups.
+    assert_eq!(pgzfsd::procfs::process_uid(pid), Some(pg_user().uid));
+    let proc_status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    assert!(proc_status.lines().any(|l| l.trim_end() == "Groups:"), "{proc_status}");
+    // The postmaster is exempt from the OOM killer; its backends are not.
+    assert_eq!(oom_score_adj(pid), "-1000");
+    let client = connect(&a.database_url).await.unwrap();
+    let backend: i32 = client.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+    assert_eq!(oom_score_adj(backend as u32), "0");
+
+    // A backend that allocates past memory_max is OOM-killed. Postgres restarts its backends in
+    // place: same postmaster, data intact, nothing for the supervisor to do.
+    let oom = client.query_one("SELECT length(repeat('x', 400 * 1024 * 1024))", &[]).await;
+    assert!(oom.is_err(), "allocating 400 MB under a 192 MB limit succeeded");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let client = loop {
+        match connect(&a.database_url).await {
+            Ok(c) if c.simple_query("SELECT 1").await.is_ok() => break c,
+            _ => assert!(Instant::now() < deadline, "the instance did not come back after the OOM kill"),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(count_items(&client).await, 7);
+    assert_eq!(env.cluster_of("scopetest-a").await.running_pid().unwrap(), Some(pid));
+    let events = cgroup_file(pid, "memory.events");
+    assert!(events.lines().any(|l| l.starts_with("oom_kill ") && l != "oom_kill 0"), "{events}");
+    assert_eq!(d.check_health().await.unwrap(), HealthReport::default());
+    assert_eq!(status(&env, "scopetest-a"), InstanceStatus::Ready);
+    drop(client);
+
+    // A daemon restart leaves the scope alone, and the server is adopted inside it.
+    drop(d);
+    env.restart().await;
+    let d = Arc::clone(env.d());
+    let report = d.recover().await.unwrap();
+    assert_eq!(report.adopted, ["scopetest-a", "scopetest-legacy"]);
+    assert_eq!(report.unconfined, ["scopetest-legacy"]);
+    assert_eq!(pgzfsd::resources::unit_of(pid).as_deref(), Some("pgzfsd-instance-scopetest-a.scope"));
+
+    // Restarts reuse the scope's name: the old scope empties as the old server stops.
+    for name in ["scopetest-a", "scopetest-legacy", "scopetest-a"] {
+        d.restart(name).await.unwrap();
+        let new_pid = env.cluster_of(name).await.running_pid().unwrap().unwrap();
+        assert_eq!(pgzfsd::resources::unit_of(new_pid), Some(format!("pgzfsd-instance-{name}.scope")));
+        assert_eq!(cgroup_file(new_pid, "memory.max"), (192u64 << 20).to_string());
+    }
+    drop(d);
+    env.restart().await;
+    let report = env.d().recover().await.unwrap();
+    assert!(report.unconfined.is_empty(), "{report:?}");
+
+    // A supervisor restart after a crash starts the server in its scope too.
+    kill_postmaster(&env, "scopetest-a").await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while env.d().check_health().await.unwrap().restarted.is_empty() {
+        assert!(Instant::now() < deadline, "the supervisor never restarted the instance");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let pid = env.cluster_of("scopetest-a").await.running_pid().unwrap().unwrap();
+    assert_eq!(pgzfsd::resources::unit_of(pid).as_deref(), Some("pgzfsd-instance-scopetest-a.scope"));
+}

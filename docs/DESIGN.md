@@ -39,6 +39,28 @@ Typical consumers are Rails apps and CI jobs that want a fresh `DATABASE_URL`.
 - **Liveness** (`running_pid`) trusts `postmaster.pid` only if its data-directory line names this `pgdata` (a clone carries the template's file), and `/proc/<pid>/cwd` is this `pgdata` too, which guards against PID reuse.
 - **Leftover tools.** With `KillMode=process`, a daemon killed mid-import leaves `initdb` or `pg_restore` running. They work in the dataset root, outside `pgdata`, so the server sweep misses them. Before destroying an import's (or orphan's, or instance's) dataset, every process **of the OS user** whose cwd is inside the dataset is SIGKILLed (`kill_tools`); other users' processes, such as an administrator's shell, are never touched.
 
+### Resource limits
+
+With `[resources] enforcement = "systemd"`, each instance's server runs in its own transient systemd scope, so that no instance can take the host's memory, CPU or process slots from the others or from the daemon:
+
+```
+-.slice
+├─ system.slice
+│  └─ pgzfsd.service                      the daemon (and its short-lived tools)
+└─ pgzfsd.slice                           shipped unit
+   └─ pgzfsd-instances.slice              shipped unit; [resources.all_instances]
+      └─ pgzfsd-instance-<name>.scope     one per instance; [resources.instance]
+```
+
+- **Placement.** `pg_ctl start` runs under `systemd-run --scope --unit=pgzfsd-instance-<name>.scope --slice=pgzfsd-instances.slice --uid=<os_user> --gid=… -p <limits> --`. In scope mode systemd-run registers its own PID in the new scope, switches uid and gid, and execs `pg_ctl`, so the postmaster and every backend are born inside the scope, with no window outside it. The daemon drops its supplementary groups before exec, since systemd-run keeps them. Nothing else changes: the daemon holds no handle on the postmaster, liveness is still `running_pid`, stops still go through `pg_ctl` and the cwd sweep, and the supervisor still owns restarts. Transient `.service` units were rejected because systemd's `Restart=` would compete with the supervisor and reconciliation; D-Bus `StartTransientUnit` with `PIDs=` because moving a spawned PID races its first fork and needs a D-Bus client; `Delegate=` on `pgzfsd.service` because instances would stay inside the service's cgroup.
+- **Scope settings.** The configured limits (`MemoryMax`, `MemoryHigh`, `MemorySwapMax`, `CPUQuota`, `CPUWeight`, `TasksMax`), `MemorySwapMax=0` unless configured, `OOMPolicy=continue` on systemd 253 and later (scopes ignore it before; the default, `stop`, would stop the whole instance at the first OOM kill), `KillSignal=SIGINT` and `TimeoutStopSec=<pg_stop_timeout_secs>` for host shutdown (SIGINT is a fast shutdown for the postmaster and a query cancel for backends), and `--collect`, so a failed scope is unloaded once empty and its name can be used again.
+- **OOM.** After `pg_ctl start` returns, the daemon writes `-1000` to the postmaster's `oom_score_adj`, and `pg_ctl` runs with `PG_OOM_ADJUST_FILE=/proc/self/oom_score_adj` and `PG_OOM_ADJUST_VALUE=0`, so every child resets its own to 0, as the PostgreSQL docs recommend. `memory.oom.group` stays 0. An OOM kill in the scope therefore takes a backend; the postmaster terminates the other backends, reinitialises shared memory and recovers, all while `running_pid` sees it alive, so the supervisor has nothing to do. If the postmaster itself dies, the usual restart backoff and `max_restart_attempts` apply.
+- **Restarts and reboots.** Scopes live outside `pgzfsd.service`, so daemon restarts never touch them. Every start (provision, refresh, `restart`, a supervisor restart, the first start after a reboot) creates the scope from the current config; transient scopes don't survive a reboot and need not. A stop can leave the old scope loaded briefly, since systemd notices it emptied asynchronously: when systemd-run reports that the unit already exists, the start stops it (nothing of ours runs in it any more) and tries once more. Reconciliation reports an adopted server outside its scope (started while enforcement was `none`) as `unconfined`; `restart` confines it. Moving a running process tree into a new scope is not worth a D-Bus client for what is an upgrade one-off.
+- **Host shutdown.** Scopes are stopped before shutdown, and are ordered after their slice, which the shipped units order after `zfs-mount.service`, so servers get their SIGINT while their datasets are still mounted. Without scopes, servers in `pgzfsd.service` are left to the final kill.
+- **The slice.** `[resources.all_instances]` is applied to `pgzfsd-instances.slice` at startup with `systemctl set-property --runtime`, only for the limits that are set, so operators' drop-ins for the others stand.
+- **Requirements.** The daemon is root, which is all `systemd-run` and `systemctl set-property` need. At startup (and in `--check-config`) it checks that systemd is PID 1, cgroup v2 has the `memory`, `cpu` and `pids` controllers, and systemd is 252 or later; otherwise it refuses to start rather than run instances unbounded. With `enforcement = "none"` (the default, and the setting for containers and hosts without systemd) servers start as before, without scopes, and no limit may be set.
+- **Not limited.** IO: ZFS writes are issued by its own kernel threads and reads served mostly from the ARC, neither charged to the instance's cgroup, so `IOWeight` and `IO*BandwidthMax` would promise control they don't deliver; disk space is bounded by `refquota`. The ARC is not charged to the scope's memory either. Import servers and `pg_restore` still run in `pgzfsd.service`.
+
 ## 2. ZFS dataset layout
 
 ```
@@ -136,7 +158,7 @@ Both refresh modes and provision share one `clone_and_start(source_snapshot)` ro
 **Mounting.** Starting an instance (provision, refresh, supervisor restart, reconciliation) requires its dataset to be mounted. An unmounted one gets one `zfs mount`; if it is still unmounted the start fails. Fix-ups are never written into a bare mountpoint directory: on some OpenZFS versions files there would block the real mount later.
 
 ### Restart
-Applies the daemon's current `[instance_profile]`, listen addresses and HBA rules to an existing instance, keeping its data. Those are passed on the command line and written into `conf/` at every start (§4 Provision step 5), and nothing else ever reloads or restarts a running server: a daemon restart adopts servers as they are (§5), so a config change reaches only instances started after it.
+Applies the daemon's current `[instance_profile]`, listen addresses, HBA rules and `[resources.instance]` limits to an existing instance, keeping its data. Those are passed on the command line and written into `conf/` at every start (§4 Provision step 5), and nothing else ever reloads or restarts a running server: a daemon restart adopts servers as they are (§5), so a config change reaches only instances started after it.
 1. Take the instance lock. **Validate before anything changes**: the instance is `ready`, `stopped` or `failed` (not mid-operation, and not `lost`) and has a mounted dataset of its own. A `failed` instance whose dataset is gone (say, after a failed refresh) is refused with `invalid_state`; refresh recovers it. A rejected restart changes nothing.
 2. Record the intent: status `ready`, desired state `running`, error cleared, `restart_attempts` 0.
 3. `pg_ctl stop -m fast` (escalating like destroy), then the start sequence the supervisor uses: stop leftovers, rewrite `conf/`, start with the current settings, set the app role's password. The port, password and URL are unchanged; connected clients are disconnected.
@@ -174,7 +196,7 @@ Reconciliation (`Daemon::recover`: reconcile, then a GC pass) runs once at start
    - `destroying`: finish the destroy.
    - `ready` or `stopped` with no dataset of its own: mark `lost`. Only those states: a `failed` instance (say, after a failed refresh) legitimately has no dataset.
    - `failed` and `lost` are left alone.
-5. Running postmasters: `running_pid` (§1). Live ones are adopted, untouched. Instances whose desired state is `running` but which are not running (host reboots) are **handed to the supervisor**, which starts them on its first pass without a backoff and, if that fails, retries with backoff up to `max_restart_attempts` like any other restart. Reconciliation itself starts nothing, so the API comes up without waiting for every instance to start, and one failed start (a port briefly taken, a slow recovery) is retried instead of being final.
+5. Running postmasters: `running_pid` (§1). Live ones are adopted, untouched. With instance scopes (§1, *Resource limits*), one running outside `pgzfsd-instance-<name>.scope` (per `/proc/<pid>/cgroup`) is reported as `unconfined`. Instances whose desired state is `running` but which are not running (host reboots) are **handed to the supervisor**, which starts them on its first pass without a backoff and, if that fails, retries with backoff up to `max_restart_attempts` like any other restart. Reconciliation itself starts nothing, so the API comes up without waiting for every instance to start, and one failed start (a port briefly taken, a slow recovery) is retried instead of being final.
 6. Tagged datasets with no DB row are orphans; datasets without tags (or with tags that don't fit their place) are *unmanaged*. Both are reported. With `orphan_policy = destroy`, orphans are destroyed (servers and tools in them stopped first), instances before templates, since an orphan instance may be a clone of an orphan template. Unmanaged datasets are never destroyed. And if state has **no rows at all**, nothing is destroyed whatever the policy: an empty state database more likely means a wrong `state_dir` than a pool full of orphans.
 
 ### Supervisor
@@ -182,6 +204,7 @@ Reconciliation (`Daemon::recover`: reconcile, then a GC pass) runs once at start
    - An instance that stays up for `restart_stable_secs` after a restart has its count reset.
    - After `max_restart_attempts` (default 5) failed attempts it becomes `failed`, with the tail of its log recorded. An `fsync=off` instance can be unrecoverable after power loss.
    - `refresh` (either mode) recovers a `failed` instance, because it re-clones the dataset. `restart` recovers one in place, keeping its data, if its dataset is still there (§4 Restart).
+   - An OOM kill inside an instance's scope takes a backend, not the postmaster (§1, *Resource limits*), so the server stays alive and the supervisor does nothing.
    - An instance whose dataset has disappeared becomes `lost`.
    - The count is persisted; the timing is in memory, so after a daemon restart the clocks start over.
 
@@ -233,7 +256,7 @@ An instance is `{name, status, template_name, template_id, origin_template_id, p
 
 ## 7. Configuration (TOML, `/etc/pgzfsd/config.toml`)
 
-Every key, its default and its validation are documented in [CONFIG.md](CONFIG.md); `packaging/config.example.toml` lists them all. Unknown keys are errors (except in the free maps `[instance_profile]` and `[pool_root_props]`), and values rendered into `pg_hba.conf` and `DATABASE_URL` (`app_role`, `app_database`, `hba_allowed_cidrs`) are validated at load.
+Every key, its default and its validation are documented in [CONFIG.md](CONFIG.md); `packaging/config.example.toml` lists them all. Unknown keys are errors (except in the free maps `[instance_profile]` and `[pool_root_props]`), and values rendered into `pg_hba.conf` and `DATABASE_URL` (`app_role`, `app_database`, `hba_allowed_cidrs`) are validated at load. `[resources]` limits are checked against `[instance_profile]` (enough processes for its connections and workers, more memory than `shared_buffers`), and with `enforcement = "systemd"` the host is checked at startup (§1, *Resource limits*).
 
 ## 8. Code layout (Cargo workspace)
 
@@ -267,9 +290,13 @@ crates/pgzfsd/             daemon (lib + bin)
                            axum routers (Unix: no auth; TCP: bearer auth), error mapping, socket
                            creation, graceful serve; handlers run operations in tracked tasks
   src/systemd.rs           sd_notify
+  src/resources.rs         [resources] limits and their validation, instance scopes (systemd-run
+                           arguments), host checks, the slice's limits, /proc/<pid>/cgroup
 crates/pgzfs/              client library (hyper HTTP/1 over the Unix socket or TCP) and the CLI
                            (`cli::run`, a library function so tests drive the real commands)
 packaging/pgzfsd.service   systemd unit (Type=notify, KillMode=process)
+packaging/pgzfsd.slice, packaging/pgzfsd-instances.slice
+                           slices for instance scopes, ordered after zfs-mount.service
 packaging/pgzfsd.sysusers  the socket group
 scripts/zfs-integration.sh real-ZFS test run on a throwaway file-backed pool
 docs/DESIGN.md
@@ -294,17 +321,19 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
 
 ## 9. Status
 
-Everything in §1–§8 is implemented: import, provision, refresh in both modes, restart, destroy, template GC, the TTL reaper, startup reconciliation, the supervisor, the HTTP API with the `pgzfs` CLI, both ZFS backends and the systemd packaging. The verification in §10 passes on PostgreSQL 18 and 19, against FakeZfs and against real OpenZFS on Ubuntu 24.04.
+Everything in §1–§8 is implemented: import, provision, refresh in both modes, restart, destroy, template GC, the TTL reaper, startup reconciliation, the supervisor, the HTTP API with the `pgzfs` CLI, both ZFS backends and the systemd packaging. Instance scopes with config-wide limits (§1, *Resource limits*) are implemented too. The verification in §10 passes on PostgreSQL 18 and 19, against FakeZfs and against real OpenZFS on Ubuntu 24.04.
 
 Planned, not implemented:
 - Streaming dump upload over HTTP into the `staging` dataset (§4, Import).
 - Native TLS on the TCP listeners (§6, Transport security).
+- Resource limits per template name and per instance (set at create, capped by operator ceilings, persisted on the instance row and changed live with `systemctl set-property`), and cgroup counters (OOM kills, throttling, memory and process use) in the instance API (§1, *Resource limits*).
+- Import servers and `pg_restore` in scopes of their own, then `KillMode=mixed` for `pgzfsd.service`.
 
 ## 10. Verification
 
 - **Unit tests** (`cargo test`): port allocation; state transitions; GC eligibility rules; settings rendering; `CliZfs` argument construction, output parsing and error classification (with output and messages as OpenZFS prints them), and its process handling against a stub `zfs` (locale, timeout, busy retries, missing binary).
 - **Backend contract** (`tests/zfs_contract.rs`, in every `cargo test`): what the daemon relies on from any `Zfs` backend (§2), run against FakeZfs, and against CliZfs in the real-ZFS run.
-- **End-to-end tests without ZFS** (`cargo test -p pgzfsd --features e2e`, as root). They fail rather than skip without root or the binaries; `PGZFSD_TEST_PG_BIN` overrides the binary directory. Clusters run socket-only so tests never contend for TCP ports, and a drop guard stops them if an assertion fails. These use `FakeZfs` with real PostgreSQL binaries: version `PGZFSD_TEST_PG_MAJOR` (default 18) from `/usr/lib/postgresql/<version>/bin`. CI runs them on 18 and on the newest release, 19. Each test is a short sequence:
+- **End-to-end tests without ZFS** (`cargo test -p pgzfsd --features e2e`, as root). They fail rather than skip without root or the binaries (and the resource-limit test without systemd as PID 1 and cgroup v2); `PGZFSD_TEST_PG_BIN` overrides the binary directory. Clusters run socket-only so tests never contend for TCP ports, and a drop guard stops them if an assertion fails. These use `FakeZfs` with real PostgreSQL binaries: version `PGZFSD_TEST_PG_MAJOR` (default 18) from `/usr/lib/postgresql/<version>/bin`. CI runs them on 18 and on the newest release, 19. Each test is a short sequence:
   1. Make a small `pg_dump -Fc` fixture.
   2. Import it, provision two instances, and connect with the returned URLs.
   3. Write different data to each and check that they are isolated.
@@ -316,7 +345,8 @@ Planned, not implemented:
   9. Change `[instance_profile]` and restart the daemon: running servers keep their settings. `restart` applies the new ones with the data and URL kept; one killed between stop and start is started by the supervisor after reconciliation; one with a setting the server rejects ends `failed`, and a restart once the config is fixed recovers it.
   10. The API through the real CLI code: the whole lifecycle, every error code path, TCP token checks on two TCP listeners, socket permissions, and a client that disconnects mid-provision (the provision still completes; with operations run inline the test fails).
   11. New datasets that come up unmounted get one `zfs mount` before anything is written into them, or the import or provision fails and the dataset is destroyed. A supervisor pass lists datasets once.
-  12. The `pgzfsd` binary with the fake backend: `READY=1` once serving, a second daemon on the same `state_dir` refused, SIGTERM exits cleanly and leaves databases running, and a restart adopts them.
+  12. With `[resources] enforcement = "systemd"` (the test needs systemd as PID 1 and cgroup v2, as on the CI runners): a server started before enforcement is adopted as `unconfined`; new servers run in their scope, as `postgres` with no supplementary groups, with the configured cgroup limits and swap off, and the slice gets its limit; the postmaster's `oom_score_adj` is -1000 and a backend's 0; a backend allocating past `memory_max` is OOM-killed while the postmaster survives and the instance stays `ready` with its data; a daemon restart leaves the scope alone; restarts and supervisor restarts reuse the scope's name, and `restart` confines the unconfined server.
+  13. The `pgzfsd` binary with the fake backend: `READY=1` once serving, a second daemon on the same `state_dir` refused, SIGTERM exits cleanly and leaves databases running, and a restart adopts them.
 - **Real-ZFS integration** (on a Linux host or VM with OpenZFS, as root, with PostgreSQL 18 or later and a `postgres` user). `scripts/zfs-integration.sh` creates a pool named `pgzt-<random>` on a sparse 8 GiB file, with `compression=lz4`. It runs the contract suite and the `e2e_ops`, `e2e_recovery` and `e2e_api` tests against it with CliZfs, then destroys that pool, and never one it did not create:
 
   ```bash

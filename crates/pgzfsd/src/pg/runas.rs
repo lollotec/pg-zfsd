@@ -45,6 +45,31 @@ impl OsUser {
         cmd
     }
 
+    /// Like [`OsUser::command`], but `program` runs in a new transient systemd scope:
+    /// `systemd-run` starts as root with `scope_args` (see [`crate::resources::Scope`]), creates
+    /// the scope with its own PID, switches to this user's uid and gid, and execs `program`. So
+    /// `program` and everything it forks are inside the scope from the start.
+    pub fn command_in_scope(&self, scope_args: &[String], program: impl AsRef<OsStr>, cwd: &Path) -> Command {
+        let mut cmd = Command::new("systemd-run");
+        cmd.args(scope_args)
+            .arg(program)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("HOME", cwd)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        // systemd-run switches uid and gid but keeps supplementary groups: drop the daemon's
+        // first, as the standard library does for `uid()`, so no root group leaks into Postgres.
+        // SAFETY: setgroups is a single async-signal-safe syscall, and the closure allocates
+        // nothing.
+        unsafe {
+            cmd.pre_exec(|| nix::unistd::setgroups(&[]).map_err(std::io::Error::from));
+        }
+        cmd
+    }
+
     /// chown `path` to this user.
     pub fn chown(&self, path: &Path) -> Result<()> {
         std::os::unix::fs::chown(path, Some(self.uid), Some(self.gid))?;

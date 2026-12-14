@@ -1,0 +1,6 @@
+[Unit]
+Description=pg-zfsd: everything run on behalf of its users
+Documentation=https://github.com/lollotec/pg-zfsd
+# Host shutdown order: the instance scopes inside stop first (units are ordered after their
+# slice), then this slice, then ZFS unmounts, so servers stop while their datasets are mounted.
+After=zfs-mount.service

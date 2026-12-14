@@ -132,6 +132,29 @@ unix_group = "pgzfsd"
 # [auth]
 # token_sha256 = ["<64 hex characters>"]
 
+# Resource limits (docs/CONFIG.md, "Resource limits"). With enforcement = "systemd", each
+# instance's server runs in its own systemd scope, pgzfsd-instance-<name>.scope, in
+# pgzfsd-instances.slice; this needs systemd 252 or later as PID 1 and cgroup v2. "none" (the
+# default) runs servers without scopes or limits, and then no limit may be set. Every limit is
+# unset by default except memory_swap_max, which is "0" for instances under systemd. The values
+# below are examples. Sizes take K, M, G or T (base 1024) or "infinity".
+# [resources]
+# enforcement = "systemd"
+#
+# Limits for each instance, applied when its server starts (pgzfs restart applies a change).
+# [resources.instance]
+# memory_max = "1G"                 # hard cap: an OOM kill takes one backend, the instance stays up
+# memory_high = "768M"              # reclaim and throttle above this; nothing is killed
+# memory_swap_max = "0"             # the default under systemd
+# cpu_quota = "200%"                # at most two CPUs
+# cpu_weight = 100                  # share under contention, 1-10000 (systemd's default is 100)
+# tasks_max = 256                   # processes: must exceed what [instance_profile] allows
+#
+# Limits for all instances together, set on pgzfsd-instances.slice when the daemon starts.
+# [resources.all_instances]
+# memory_max = "48G"
+# cpu_quota = "1200%"
+
 # ZFS backend: "cli" runs the zfs command. The alternative, for development and tests only, uses
 # directories standing in for datasets (no copy-on-write):
 #

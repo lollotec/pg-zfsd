@@ -15,6 +15,7 @@ use crate::pg::binaries::PgBinaries;
 use crate::pg::cluster::{Cluster, ClusterLayout};
 use crate::pg::runas::OsUser;
 use crate::pg::settings;
+use crate::resources::{Enforcement, Scope, SystemdHost};
 use crate::state::{InstanceRecord, State};
 use crate::zfs::Zfs;
 use crate::{names, Error, Result};
@@ -35,6 +36,8 @@ pub struct Daemon<Z> {
     pub(crate) gc_lock: tokio::sync::Mutex<()>,
     /// The supervisor's in-memory restart bookkeeping, by instance name.
     pub(crate) health: std::sync::Mutex<std::collections::HashMap<String, crate::supervisor::Health>>,
+    /// The systemd running instance scopes, with `[resources] enforcement = "systemd"`.
+    pub systemd: Option<SystemdHost>,
     clock: fn() -> i64,
     /// Exclusive lock on `state_dir`, held for the daemon's lifetime.
     _lock: StateDirLock,
@@ -122,6 +125,15 @@ impl<Z: Zfs> Daemon<Z> {
         let bins = PgBinaries::new(&cfg.pg_bin_dir, cfg.pg_major);
         bins.verify(&user).await?;
         check_import_dir(&cfg.import_dir, &user).await?;
+        let systemd = match cfg.resources.enforcement {
+            Enforcement::None => None,
+            Enforcement::Systemd => {
+                let host = SystemdHost::detect().await?;
+                host.apply_slice_limits(&cfg.resources.all_instances).await?;
+                tracing::info!(systemd = host.version, "instances run in systemd scopes");
+                Some(host)
+            }
+        };
         let daemon = Self {
             instance_locks: KeyedLocks::default(),
             import_locks: KeyedLocks::default(),
@@ -129,6 +141,7 @@ impl<Z: Zfs> Daemon<Z> {
             provision_slots: Semaphore::new(cfg.max_concurrent_provisions),
             gc_lock: tokio::sync::Mutex::new(()),
             health: Default::default(),
+            systemd,
             clock: system_clock,
             _lock: lock,
             cfg,
@@ -190,6 +203,12 @@ impl<Z: Zfs> Daemon<Z> {
 
     pub(crate) fn ident(&self) -> String {
         settings::render_ident(&self.cfg.os_user)
+    }
+
+    /// The scope `name`'s server starts in, if instances run in scopes.
+    pub fn instance_scope(&self, name: &str) -> Option<Scope> {
+        let host = self.systemd.as_ref()?;
+        Some(self.cfg.resources.instance_scope(name, host, self.cfg.pg_stop_timeout_secs))
     }
 
     pub(crate) fn start_timeout(&self) -> Duration {

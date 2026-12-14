@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use pgzfsd::config::{Config, ZfsBackend};
 use pgzfsd::daemon::{Daemon, StateDirLock};
+use pgzfsd::resources::{Enforcement, SystemdHost};
 use pgzfsd::zfs::{cli::CliZfs, fake::FakeZfs, AnyZfs};
 use pgzfsd::{api, systemd};
 
@@ -41,6 +42,10 @@ async fn main() -> anyhow::Result<()> {
     let cfg = Config::load(&args.config).with_context(|| format!("loading {}", args.config.display()))?;
     tracing::info!(pool_root = %cfg.pool_root, pg_major = cfg.pg_major, "configuration loaded");
     if args.check_config {
+        if cfg.resources.enforcement == Enforcement::Systemd {
+            let host = SystemdHost::detect().await?;
+            tracing::info!(systemd = host.version, "instance scopes can be created here");
+        }
         return Ok(());
     }
 

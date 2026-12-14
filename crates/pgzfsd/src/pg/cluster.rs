@@ -19,6 +19,7 @@ use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
 
 use crate::procfs;
+use crate::resources::{self, Scope};
 
 use super::binaries::PgBinaries;
 use super::runas::{self, OsUser};
@@ -158,6 +159,20 @@ impl Cluster {
     /// binaries. On failure the error carries the tail of the server log, and any half-started
     /// server is stopped, so `Err` always means "not running".
     pub async fn start(&self, settings: &BTreeMap<String, String>, timeout: Duration) -> Result<()> {
+        self.start_in(settings, timeout, None).await
+    }
+
+    /// [`Cluster::start`], optionally inside a new systemd scope (DESIGN.md §1, *Resource
+    /// limits*): `pg_ctl` runs under `systemd-run --scope`, so the postmaster and every backend
+    /// are born in the scope. In a scope, the postmaster also gets `oom_score_adj = -1000` and its
+    /// children reset theirs to 0 (`PG_OOM_ADJUST_*`), so an OOM kill inside the scope takes a
+    /// backend, after which Postgres restarts its backends in place, never the postmaster.
+    pub async fn start_in(
+        &self,
+        settings: &BTreeMap<String, String>,
+        timeout: Duration,
+        scope: Option<&Scope>,
+    ) -> Result<()> {
         self.bins.check_data_dir(&self.layout.pgdata())?;
         if let Some(pid) = self.running_pid()? {
             return Err(Error::InvalidState(format!(
@@ -167,9 +182,49 @@ impl Cluster {
         }
         self.clear_stale_pid_files()?;
 
+        let mut retried = false;
+        loop {
+            let started = self.pg_ctl_start(settings, timeout, scope).await;
+            match (started, scope) {
+                (Ok(()), None) => return Ok(()),
+                (Ok(()), Some(_)) => {
+                    self.protect_postmaster();
+                    return Ok(());
+                }
+                // A scope of the same name can still be loaded: systemd notices that the last
+                // stop emptied it asynchronously. Nothing of ours runs in it any more (the
+                // caller stopped every server process here), so stop it and try once more.
+                (Err(StartError::ScopeExists(msg)), Some(scope)) if !retried => {
+                    tracing::warn!(unit = %scope.unit, %msg, "scope still loaded; stopping it and retrying");
+                    resources::stop_unit(&scope.unit).await?;
+                    retried = true;
+                }
+                (Err(StartError::ScopeExists(msg)), _) => return Err(Error::Systemd(msg)),
+                (Err(StartError::Other(e)), _) => return Err(e),
+            }
+        }
+    }
+
+    async fn pg_ctl_start(
+        &self,
+        settings: &BTreeMap<String, String>,
+        timeout: Duration,
+        scope: Option<&Scope>,
+    ) -> std::result::Result<(), StartError> {
         // pg_ctl's own output goes to a file, never a pipe: see module docs.
-        let pg_ctl_log = self.open_log(&self.layout.pg_ctl_log_file())?;
-        let mut cmd = self.user.command(self.bins.tool("pg_ctl"), &self.layout.root);
+        let pg_ctl_log_path = self.layout.pg_ctl_log_file();
+        let pg_ctl_log = self.open_log(&pg_ctl_log_path)?;
+        let log_start = pg_ctl_log.metadata()?.len();
+        let pg_ctl = self.bins.tool("pg_ctl");
+        let mut cmd = match scope {
+            None => self.user.command(pg_ctl, &self.layout.root),
+            Some(scope) => {
+                let mut cmd =
+                    self.user.command_in_scope(&scope.systemd_run_args(&self.user), pg_ctl, &self.layout.root);
+                cmd.env("PG_OOM_ADJUST_FILE", "/proc/self/oom_score_adj").env("PG_OOM_ADJUST_VALUE", "0");
+                cmd
+            }
+        };
         cmd.arg("start")
             .arg("-w")
             .arg(format!("--timeout={}", timeout.as_secs().max(1)))
@@ -182,18 +237,49 @@ impl Cluster {
             .stdout(Stdio::from(pg_ctl_log.try_clone()?))
             .stderr(Stdio::from(pg_ctl_log));
 
+        let program = if scope.is_some() { "systemd-run" } else { "pg_ctl" };
         let failure = match tokio::time::timeout(timeout + Duration::from_secs(5), cmd.status()).await {
             Ok(Ok(status)) if status.success() => return Ok(()),
             Ok(Ok(status)) => format!("pg_ctl start failed ({status})"),
-            // pg_ctl never ran, so nothing was started.
-            Ok(Err(e)) => return Err(Error::Postgres(format!("spawning pg_ctl: {e}"))),
+            // Nothing ran, so nothing was started.
+            Ok(Err(e)) => return Err(Error::Postgres(format!("spawning {program}: {e}")).into()),
             Err(_) => format!("pg_ctl start timed out after {timeout:?}"),
         };
+        // In a scope, systemd-run's own errors (the scope could not be created) land in
+        // pg_ctl's log, and the server log says nothing.
+        let mut failure = failure;
+        if scope.is_some() {
+            let output = read_from(&pg_ctl_log_path, log_start);
+            let output = output.trim();
+            if output.contains("already exists") && !output.contains("waiting for server") {
+                return Err(StartError::ScopeExists(output.to_owned()));
+            }
+            if !output.is_empty() {
+                failure = format!("{failure}; systemd-run/pg_ctl said: {}", runas::tail(output, 5));
+            }
+        }
         let tail = self.log_tail(20);
         if let Err(e) = self.stop(StopMode::Immediate, Duration::from_secs(10)).await {
             tracing::error!(pgdata = %self.layout.pgdata().display(), error = %e, "could not stop half-started server");
         }
-        Err(Error::Postgres(format!("{failure}: {tail}")))
+        Err(Error::Postgres(format!("{failure}: {tail}")).into())
+    }
+
+    /// Exempt the postmaster from the OOM killer (`oom_score_adj = -1000`); needs root. Its
+    /// children reset their own to 0 (`PG_OOM_ADJUST_*`), so a kill takes a backend. A failure is
+    /// logged, not fatal: the instance still runs, just less well protected.
+    fn protect_postmaster(&self) {
+        let pid = match self.running_pid() {
+            Ok(Some(pid)) => pid,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(pgdata = %self.layout.pgdata().display(), error = %e, "cannot find the postmaster");
+                return;
+            }
+        };
+        if let Err(e) = std::fs::write(format!("/proc/{pid}/oom_score_adj"), "-1000") {
+            tracing::warn!(pid, error = %e, "could not exempt the postmaster from the OOM killer");
+        }
     }
 
     /// Stop the server, starting with `mode` and escalating: fast → immediate → SIGKILL of the
@@ -466,6 +552,39 @@ impl Cluster {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         self.user.chown(path)?;
         Ok(file)
+    }
+}
+
+/// Why one `pg_ctl start` attempt failed.
+enum StartError {
+    /// systemd-run found a scope of that name still loaded; systemd's message.
+    ScopeExists(String),
+    Other(Error),
+}
+
+impl From<Error> for StartError {
+    fn from(e: Error) -> Self {
+        StartError::Other(e)
+    }
+}
+
+impl From<std::io::Error> for StartError {
+    fn from(e: std::io::Error) -> Self {
+        StartError::Other(e.into())
+    }
+}
+
+/// The contents of `path` from byte `offset` on (lossy UTF-8); empty if unreadable.
+fn read_from(path: &Path, offset: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut text = Vec::new();
+    let read = File::open(path).and_then(|mut f| {
+        f.seek(SeekFrom::Start(offset))?;
+        f.take(64 << 10).read_to_end(&mut text)
+    });
+    match read {
+        Ok(_) => String::from_utf8_lossy(&text).into_owned(),
+        Err(_) => String::new(),
     }
 }
 

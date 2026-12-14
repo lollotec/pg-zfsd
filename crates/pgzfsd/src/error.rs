@@ -38,6 +38,9 @@ pub enum Error {
     Postgres(String),
     #[error("config: {0}")]
     Config(String),
+    /// A `systemctl` or `systemd-run` call failed (`[resources] enforcement = "systemd"`).
+    #[error("systemd: {0}")]
+    Systemd(String),
     #[error("another pgzfsd holds {0} (one daemon per state_dir)")]
     AlreadyRunning(PathBuf),
     #[error("state database: {0}")]
