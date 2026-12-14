@@ -6,7 +6,8 @@
 //! GET    /v1/imports[/{job_id}]         GET /v1/templates[/{name}]
 //! POST   /v1/instances                  GET /v1/instances[/{name}]
 //! POST   /v1/instances/{name}/refresh   POST /v1/instances/{name}/extend
-//! DELETE /v1/instances/{name}           GET /healthz
+//! POST   /v1/instances/{name}/restart   DELETE /v1/instances/{name}
+//! GET    /healthz
 //! ```
 //!
 //! Operations are not cancel-safe (an interrupted one is what startup reconciliation is for), so
@@ -78,6 +79,7 @@ pub fn routes<Z: Zfs + 'static>(app: Arc<App<Z>>) -> Router {
         .route("/v1/instances", post(create_instance::<Z>).get(list_instances::<Z>))
         .route("/v1/instances/{name}", get(get_instance::<Z>).delete(destroy_instance::<Z>))
         .route("/v1/instances/{name}/refresh", post(refresh_instance::<Z>))
+        .route("/v1/instances/{name}/restart", post(restart_instance::<Z>))
         .route("/v1/instances/{name}/extend", post(extend_instance::<Z>))
         .with_state(app)
 }

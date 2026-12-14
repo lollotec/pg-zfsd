@@ -503,6 +503,24 @@ impl State {
         Ok(record)
     }
 
+    /// Record the intent to restart (DESIGN.md §4 Restart): a `ready`, `stopped` or `failed`
+    /// instance becomes `ready` with desired state `running`, no error and a clean restart count.
+    /// An interrupted restart is then an ordinary stopped server that should run, which
+    /// reconciliation hands to the supervisor.
+    pub fn begin_restart(&self, name: &str) -> Result<InstanceRecord> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inst = query_instance(&tx, name)?.ok_or_else(|| Error::InstanceNotFound(name.to_owned()))?;
+        restartable(&inst)?;
+        tx.execute(
+            "UPDATE instances SET status = ?2, desired = ?3, error = NULL, restart_attempts = 0 WHERE name = ?1",
+            params![name, InstanceStatus::Ready.as_str(), Desired::Running.as_str()],
+        )?;
+        let record = query_instance(&tx, name)?.expect("just updated");
+        tx.commit()?;
+        Ok(record)
+    }
+
     /// Delete an instance row (freeing its port). Returns whether it existed.
     pub fn delete_instance(&self, name: &str) -> Result<bool> {
         Ok(self.conn().execute("DELETE FROM instances WHERE name = ?1", [name])? == 1)
@@ -564,6 +582,19 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 fn refreshable(inst: &InstanceRecord) -> Result<()> {
     if matches!(inst.status, InstanceStatus::Provisioning | InstanceStatus::Destroying) {
         return Err(Error::InvalidState(format!("instance {} is {}", inst.name, inst.status.as_str())));
+    }
+    Ok(())
+}
+
+/// Only an instance with a server of its own to restart: not one mid-operation, and not a
+/// `lost` one, which has no dataset (refresh recovers it).
+pub(crate) fn restartable(inst: &InstanceRecord) -> Result<()> {
+    if !matches!(inst.status, InstanceStatus::Ready | InstanceStatus::Stopped | InstanceStatus::Failed) {
+        return Err(Error::InvalidState(format!(
+            "instance {} is {}; only ready, stopped or failed instances can be restarted",
+            inst.name,
+            inst.status.as_str()
+        )));
     }
     Ok(())
 }

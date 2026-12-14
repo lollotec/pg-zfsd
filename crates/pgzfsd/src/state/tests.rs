@@ -233,6 +233,38 @@ fn refresh_latest_and_origin() {
 }
 
 #[test]
+fn restart_intent() {
+    let s = State::open_in_memory().unwrap();
+    import(&s, "app", 1);
+    s.create_instance(&new_instance("a", "app"), &limits()).unwrap();
+    assert!(matches!(s.begin_restart("zz"), Err(Error::InstanceNotFound(_))));
+
+    // Only ready, stopped and failed instances; the others are left as they are.
+    for status in
+        [InstanceStatus::Provisioning, InstanceStatus::Refreshing, InstanceStatus::Destroying, InstanceStatus::Lost]
+    {
+        s.set_instance_status("a", status, Some("why")).unwrap();
+        assert!(matches!(s.begin_restart("a"), Err(Error::InvalidState(_))), "{status:?}");
+        let a = s.instance("a").unwrap().unwrap();
+        assert_eq!((a.status, a.error.as_deref()), (status, Some("why")));
+    }
+
+    // A failed (or stopped) one becomes ready and supervised again, with a clean slate.
+    for status in [InstanceStatus::Failed, InstanceStatus::Stopped, InstanceStatus::Ready] {
+        s.set_instance_status("a", status, Some("gave up")).unwrap();
+        s.set_desired("a", Desired::Stopped).unwrap();
+        s.bump_restart_attempts("a").unwrap();
+        let a = s.begin_restart("a").unwrap();
+        assert_eq!(
+            (a.status, a.desired, a.restart_attempts, a.error.as_deref()),
+            (InstanceStatus::Ready, Desired::Running, 0, None),
+            "{status:?}"
+        );
+        assert_eq!(s.instance("a").unwrap().unwrap(), a);
+    }
+}
+
+#[test]
 fn guarded_transitions() {
     let s = State::open_in_memory().unwrap();
     import(&s, "app", 1);

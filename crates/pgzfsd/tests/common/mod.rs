@@ -164,11 +164,20 @@ pub struct Faults {
     pub unmount_new: AtomicBool,
     /// Calls to `list` so far.
     pub list_calls: std::sync::atomic::AtomicUsize,
+    /// When nonzero, the `list` call that makes `list_calls` reach this number signals
+    /// `list_paused` and never returns, like `pause_after_clone`.
+    pub pause_at_list_call: std::sync::atomic::AtomicUsize,
+    pub list_paused: tokio::sync::Notify,
 }
 
 impl Faults {
     pub fn set(flag: &AtomicBool, on: bool) {
         flag.store(on, Ordering::SeqCst);
+    }
+    /// Pause the `n`th `list` call from now (1 = the next one).
+    pub fn pause_list_call(&self, n: usize) {
+        let at = self.list_calls.load(Ordering::SeqCst) + n;
+        self.pause_at_list_call.store(at, Ordering::SeqCst);
     }
     pub fn unmount(&self, dataset: &str) {
         self.unmounted.lock().unwrap().insert(dataset.to_owned());
@@ -249,7 +258,12 @@ impl Zfs for FlakyZfs {
         self.inner.mount(d).await
     }
     async fn list(&self, r: &str) -> pgzfsd::Result<Vec<DatasetInfo>> {
-        self.faults.list_calls.fetch_add(1, Ordering::SeqCst);
+        let call = self.faults.list_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.faults.pause_at_list_call.load(Ordering::SeqCst) == call {
+            self.faults.pause_at_list_call.store(0, Ordering::SeqCst);
+            self.faults.list_paused.notify_one();
+            std::future::pending::<()>().await;
+        }
         let unmounted = self.faults.unmounted.lock().unwrap().clone();
         let mut list = self.inner.list(r).await?;
         for d in &mut list {

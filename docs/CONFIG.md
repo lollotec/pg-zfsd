@@ -137,6 +137,11 @@ Setting the table replaces the whole default profile, so list every setting you 
 out gets the Postgres default. `port`, `listen_addresses`, `unix_socket_directories`, `hba_file`
 and `ident_file` are always set by the daemon and cannot be overridden here.
 
+These settings, `instance_listen_addresses` and `hba_allowed_cidrs` are applied each time an
+instance's server starts. Restarting the daemon leaves running servers as they are, so after a
+change, `pgzfs restart <name>` (or `pgzfs restart --all`) applies it to existing instances,
+keeping their data. New instances get it straight away.
+
 ### Lifecycle
 
 | Key | Default | Purpose |

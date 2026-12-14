@@ -230,6 +230,15 @@ pub async fn refresh_instance<Z: Zfs + 'static>(
     Ok(Json(instance_to_wire(&app.daemon, &p.instance)))
 }
 
+pub async fn restart_instance<Z: Zfs + 'static>(
+    State(app): S<Z>,
+    name: Result<Path<String>, PathRejection>,
+) -> Res<Json<wire::Instance>> {
+    let name = path(name)?;
+    let inst = app.run(|d| async move { d.restart(&name).await }).await?;
+    Ok(Json(instance_to_wire(&app.daemon, &inst)))
+}
+
 pub async fn extend_instance<Z: Zfs + 'static>(
     State(app): S<Z>,
     name: Result<Path<String>, PathRejection>,

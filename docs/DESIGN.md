@@ -135,6 +135,15 @@ Both refresh modes and provision share one `clone_and_start(source_snapshot)` ro
 
 **Mounting.** Starting an instance (provision, refresh, supervisor restart, reconciliation) requires its dataset to be mounted. An unmounted one gets one `zfs mount`; if it is still unmounted the start fails. Fix-ups are never written into a bare mountpoint directory: on some OpenZFS versions files there would block the real mount later.
 
+### Restart
+Applies the daemon's current `[instance_profile]`, listen addresses and HBA rules to an existing instance, keeping its data. Those are passed on the command line and written into `conf/` at every start (§4 Provision step 5), and nothing else ever reloads or restarts a running server: a daemon restart adopts servers as they are (§5), so a config change reaches only instances started after it.
+1. Take the instance lock. **Validate before anything changes**: the instance is `ready`, `stopped` or `failed` (not mid-operation, and not `lost`) and has a mounted dataset of its own. A `failed` instance whose dataset is gone (say, after a failed refresh) is refused with `invalid_state`; refresh recovers it. A rejected restart changes nothing.
+2. Record the intent: status `ready`, desired state `running`, error cleared, `restart_attempts` 0.
+3. `pg_ctl stop -m fast` (escalating like destroy), then the start sequence the supervisor uses: stop leftovers, rewrite `conf/`, start with the current settings, set the app role's password. The port, password and URL are unchanged; connected clients are disconnected.
+4. If the start fails (a setting the server rejects, say), the instance becomes `failed` with `restart failed: <reason>`, and the supervisor leaves it alone rather than retrying a bad config. Once the cause is fixed, a restart recovers it in place; so do refresh and destroy, as for any `failed` instance.
+
+A restart needs no state of its own: interrupted after step 2, it leaves a `ready` instance that should be running, so reconciliation adopts its server if it is up or hands it to the supervisor, which starts it with the settings then in force (§5).
+
 ### Destroy
 Take the lock, set status `destroying`, stop Postgres (fast, then immediate, then SIGKILL) and kill leftover tools, run `zfs destroy -r`, delete the row (which frees the port), then trigger GC. Works on rows in any state, including `provisioning` or `destroying` rows left by a crash. A dataset that is already gone counts as destroyed: the `Zfs` trait reports a missing dataset as a typed `DatasetNotFound` error, so this doesn't depend on any backend's message text.
 
@@ -172,7 +181,7 @@ Reconciliation (`Daemon::recover`: reconcile, then a GC pass) runs once at start
 7. A health loop (every `health_interval_secs`) checks each `ready` instance whose desired state is `running`. Liveness is polled through `running_pid` (§1), never a connection attempt. Instances whose lock is held (a refresh, say) are skipped, not waited for. A dead instance is restarted after a backoff of `restart_backoff_base_ms` doubling per attempt (capped at 60 s), counted in `restart_attempts`. Leftovers of the dead server (backends can outlive a killed postmaster) are stopped before the restart, so they can't block it or use up an attempt.
    - An instance that stays up for `restart_stable_secs` after a restart has its count reset.
    - After `max_restart_attempts` (default 5) failed attempts it becomes `failed`, with the tail of its log recorded. An `fsync=off` instance can be unrecoverable after power loss.
-   - `refresh` (either mode) recovers a `failed` instance, because it re-clones the dataset.
+   - `refresh` (either mode) recovers a `failed` instance, because it re-clones the dataset. `restart` recovers one in place, keeping its data, if its dataset is still there (§4 Restart).
    - An instance whose dataset has disappeared becomes `lost`.
    - The count is persisted; the timing is in memory, so after a daemon restart the clocks start over.
 
@@ -189,6 +198,7 @@ GET    /v1/templates[/{name}]                                    → templates: 
 POST   /v1/instances   {template?, name?, ttl_secs?}             → 201 instance (200 if `name` exists)
 GET    /v1/instances[/{name}]                                    → instance(s)
 POST   /v1/instances/{name}/refresh  {mode:"latest"|"origin"}    → 200 instance
+POST   /v1/instances/{name}/restart                              → 200 instance (same dataset, current settings)
 POST   /v1/instances/{name}/extend   {ttl_secs}                  → 200 instance (expires now + ttl; 0 = never)
 DELETE /v1/instances/{name}                                      → 204
 GET    /healthz                                                  → {status, version} (never needs a token)
@@ -219,7 +229,7 @@ An instance is `{name, status, template_name, template_id, origin_template_id, p
 
 **Transport security.** Responses contain DB passwords. The TCP listeners (`listen.tcp`, one address or a list) are therefore off by default, share one router and token set, require at least one bearer token when enabled, and is documented for loopback (the example config uses `127.0.0.1`) or trusted networks only, or behind a TLS-terminating proxy. Native TLS (via `rustls`) is a later option. Tokens are configured as SHA-256 digests (`pgzfsd --hash-token` prints one), so the config file holds no usable secret; a presented token is hashed and compared against every digest in constant time. Request logs carry method, path, status and duration only, never headers or bodies.
 
-**CLI.** `pgzfs` mirrors these endpoints: `import [--wait]`, `job`, `jobs [template]`, `templates`, `create`, `ls`, `refresh`, `extend`, `rm`, `health`, with `--json` for raw responses. For example, `pgzfs create --template myapp --ttl 4h --print-url` prints only the URL, convenient for `export DATABASE_URL=$(…)` in CI and Rails. It talks to the socket (`--socket`, `$PGZFS_SOCKET`) or to the TCP listener (`--url http://host:port`, `$PGZFS_URL`). The token comes only from `$PGZFS_TOKEN`, since command-line arguments are visible in `ps`. The client speaks plain HTTP: across untrusted networks, tunnel to the socket (e.g. `ssh -L`). Errors exit with status 1 and print `code (status): message`. `create` and `refresh` also exit with status 1 when the instance they return is not `ready` (a create of an existing name returns it in whatever status it is in, `failed` included): the instance is still printed, except with `--print-url`, which prints nothing, so `$(…)` never captures the URL of an instance that isn't serving.
+**CLI.** `pgzfs` mirrors these endpoints: `import [--wait]`, `job`, `jobs [template]`, `templates`, `create`, `ls`, `refresh`, `restart`, `extend`, `rm`, `health`, with `--json` for raw responses. For example, `pgzfs create --template myapp --ttl 4h --print-url` prints only the URL, convenient for `export DATABASE_URL=$(…)` in CI and Rails. It talks to the socket (`--socket`, `$PGZFS_SOCKET`) or to the TCP listener (`--url http://host:port`, `$PGZFS_URL`). The token comes only from `$PGZFS_TOKEN`, since command-line arguments are visible in `ps`. The client speaks plain HTTP: across untrusted networks, tunnel to the socket (e.g. `ssh -L`). Errors exit with status 1 and print `code (status): message`. `create` and `refresh` also exit with status 1 when the instance they return is not `ready` (a create of an existing name returns it in whatever status it is in, `failed` included): the instance is still printed, except with `--print-url`, which prints nothing, so `$(…)` never captures the URL of an instance that isn't serving. `restart` takes one or more names, or `--all` for every `ready` instance; it restarts them one at a time, carries on past a failure, and exits with status 1 naming each instance it could not restart.
 
 ## 7. Configuration (TOML, `/etc/pgzfsd/config.toml`)
 
@@ -250,7 +260,7 @@ crates/pgzfsd/             daemon (lib + bin)
                            SQL quoting, dump TOC parsing and filtering
   src/state/{mod.rs,migrations/}
                            SQLite access and schema migrations
-  src/ops/{import.rs,provision.rs,refresh.rs,destroy.rs,gc.rs,reconcile.rs,reaper.rs,clone_start.rs}
+  src/ops/{import.rs,provision.rs,refresh.rs,restart.rs,destroy.rs,gc.rs,reconcile.rs,reaper.rs,clone_start.rs}
   src/supervisor.rs        liveness polling, health loop, restart backoff, background loops
   src/ports.rs, src/locks.rs, src/names.rs, src/procfs.rs
   src/api/{mod.rs,handlers.rs,auth.rs}
@@ -284,7 +294,7 @@ The ZFS CLI is wrapped behind a trait in preference to libzfs bindings. The CLI'
 
 ## 9. Status
 
-Everything in §1–§8 is implemented: import, provision, refresh in both modes, destroy, template GC, the TTL reaper, startup reconciliation, the supervisor, the HTTP API with the `pgzfs` CLI, both ZFS backends and the systemd packaging. The verification in §10 passes on PostgreSQL 18 and 19, against FakeZfs and against real OpenZFS on Ubuntu 24.04.
+Everything in §1–§8 is implemented: import, provision, refresh in both modes, restart, destroy, template GC, the TTL reaper, startup reconciliation, the supervisor, the HTTP API with the `pgzfs` CLI, both ZFS backends and the systemd packaging. The verification in §10 passes on PostgreSQL 18 and 19, against FakeZfs and against real OpenZFS on Ubuntu 24.04.
 
 Planned, not implemented:
 - Streaming dump upload over HTTP into the `staging` dataset (§4, Import).
@@ -303,9 +313,10 @@ Planned, not implemented:
   6. Kill the daemon in the middle of a provision, a refresh, a destroy, a GC and an import (with a leftover tool), restart it, and check that reconciliation rolls each forward or back. Crashes are simulated by aborting the operation at a pause injected into the ZFS wrapper and reopening the daemon from disk, with servers left running as `KillMode=process` leaves them.
   7. After a restart: running servers are adopted (same postmaster, same client connection), stopped ones handed to the supervisor (started on its first pass; unmountable ones end `failed`), missing datasets reported `lost`; orphans reported, and destroyed only under `orphan_policy = destroy` with a non-empty state.
   8. Kill a postmaster: the supervisor waits out the backoff, restarts it, resets the count once stable, and after `max_restart_attempts` failed starts marks it `failed` with the reason.
-  9. The API through the real CLI code: the whole lifecycle, every error code path, TCP token checks on two TCP listeners, socket permissions, and a client that disconnects mid-provision (the provision still completes; with operations run inline the test fails).
-  10. New datasets that come up unmounted get one `zfs mount` before anything is written into them, or the import or provision fails and the dataset is destroyed. A supervisor pass lists datasets once.
-  11. The `pgzfsd` binary with the fake backend: `READY=1` once serving, a second daemon on the same `state_dir` refused, SIGTERM exits cleanly and leaves databases running, and a restart adopts them.
+  9. Change `[instance_profile]` and restart the daemon: running servers keep their settings. `restart` applies the new ones with the data and URL kept; one killed between stop and start is started by the supervisor after reconciliation; one with a setting the server rejects ends `failed`, and a restart once the config is fixed recovers it.
+  10. The API through the real CLI code: the whole lifecycle, every error code path, TCP token checks on two TCP listeners, socket permissions, and a client that disconnects mid-provision (the provision still completes; with operations run inline the test fails).
+  11. New datasets that come up unmounted get one `zfs mount` before anything is written into them, or the import or provision fails and the dataset is destroyed. A supervisor pass lists datasets once.
+  12. The `pgzfsd` binary with the fake backend: `READY=1` once serving, a second daemon on the same `state_dir` refused, SIGTERM exits cleanly and leaves databases running, and a restart adopts them.
 - **Real-ZFS integration** (on a Linux host or VM with OpenZFS, as root, with PostgreSQL 18 or later and a `postgres` user). `scripts/zfs-integration.sh` creates a pool named `pgzt-<random>` on a sparse 8 GiB file, with `compression=lz4`. It runs the contract suite and the `e2e_ops`, `e2e_recovery` and `e2e_api` tests against it with CliZfs, then destroys that pool, and never one it did not create:
 
   ```bash
