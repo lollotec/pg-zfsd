@@ -54,9 +54,9 @@ jobs:
 
       - name: Install ZFS and PostgreSQL ${{ matrix.pg }}
         run: |
-          sudo apt-get update
+          # install-postgres.sh first: it disables the runner's flaky Microsoft apt sources and runs apt-get update.
+          sudo --preserve-env=GITHUB_ACTIONS scripts/install-postgres.sh ${{ matrix.pg }}
           sudo apt-get install -y zfsutils-linux
-          sudo scripts/install-postgres.sh ${{ matrix.pg }}
 
       - name: Load ZFS
         run: |

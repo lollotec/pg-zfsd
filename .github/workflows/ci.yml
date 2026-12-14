@@ -82,7 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Install PostgreSQL ${{ matrix.pg }}
-        run: sudo scripts/install-postgres.sh ${{ matrix.pg }}
+        run: sudo --preserve-env=GITHUB_ACTIONS scripts/install-postgres.sh ${{ matrix.pg }}
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install && rustup show active-toolchain
       - name: End-to-end tests (as root)
