@@ -141,7 +141,8 @@ unix_group = "pgzfsd"
 # [resources]
 # enforcement = "systemd"
 #
-# Limits for each instance, applied when its server starts (pgzfs restart applies a change).
+# Default limits for each instance, applied when its server starts (pgzfs restart applies a
+# change to running ones).
 # [resources.instance]
 # memory_max = "1G"                 # hard cap: an OOM kill takes one backend, the instance stays up
 # memory_high = "768M"              # reclaim and throttle above this; nothing is killed
@@ -149,6 +150,17 @@ unix_group = "pgzfsd"
 # cpu_quota = "200%"                # at most two CPUs
 # cpu_weight = 100                  # share under contention, 1-10000 (systemd's default is 100)
 # tasks_max = 256                   # processes: must exceed what [instance_profile] allows
+#
+# Per template name, limits over [resources.instance] for that template's instances.
+# [resources.templates.billing]
+# memory_max = "4G"
+#
+# Ceilings for an instance's own limits, given at create (pgzfs create --memory-max 2G) or
+# changed later (pgzfs limits <name> ...). A limit without a ceiling takes any value.
+# [resources.instance_max]
+# memory_max = "8G"
+# cpu_quota = "400%"
+# tasks_max = 1024
 #
 # Limits for all instances together, set on pgzfsd-instances.slice when the daemon starts.
 # [resources.all_instances]

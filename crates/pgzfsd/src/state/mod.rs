@@ -15,7 +15,7 @@ use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use pgzfs_types::{InstanceStatus, JobStatus, RefreshMode, TemplateStatus};
+use pgzfs_types::{InstanceStatus, JobStatus, RefreshMode, ResourceLimits, TemplateStatus};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
@@ -23,7 +23,8 @@ use crate::ops::gc;
 use crate::{Error, Result};
 
 /// Schema migrations, applied in order and tracked with `PRAGMA user_version`.
-pub const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_init.sql")];
+pub const MIGRATIONS: &[&str] =
+    &[include_str!("migrations/0001_init.sql"), include_str!("migrations/0002_instance_resources.sql")];
 
 /// Mapping between enums and the strings stored in (and `CHECK`ed by) the database.
 pub trait Codec: Sized + Copy + 'static {
@@ -99,6 +100,8 @@ pub struct InstanceRecord {
     pub error: Option<String>,
     pub expires_at: Option<i64>,
     pub created_at: i64,
+    /// Its own resource limits, over the daemon's defaults for its template.
+    pub resources: ResourceLimits,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +112,7 @@ pub struct NewInstance {
     pub password: String,
     pub expires_at: Option<i64>,
     pub created_at: i64,
+    pub resources: ResourceLimits,
 }
 
 pub struct Limits<'a> {
@@ -136,7 +140,7 @@ pub struct State {
 
 const TEMPLATE_COLS: &str = "id, name, status, pg_major, dataset, snapshot, created_at, error";
 const INSTANCE_COLS: &str = "id, name, template_name, template_id, origin_template_id, status, desired, port, \
-     password, pending_source, restart_attempts, error, expires_at, created_at";
+     password, pending_source, restart_attempts, error, expires_at, created_at, resources";
 const JOB_COLS: &str = "id, template_id, source, status, log_path, error, started_at, finished_at";
 
 impl State {
@@ -371,11 +375,11 @@ impl State {
         };
         let port = crate::ports::allocate(&limits.port_range, &used, limits.port_usable)?;
         tx.execute(
-            &format!("INSERT INTO instances ({INSTANCE_COLS}) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, NULL, 0, NULL, ?9, ?10)"),
+            &format!("INSERT INTO instances ({INSTANCE_COLS}) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, NULL, 0, NULL, ?9, ?10, ?11)"),
             params![
                 new.id.to_string(), new.name, new.template_name, template_id.to_string(),
                 InstanceStatus::Provisioning.as_str(), Desired::Running.as_str(), port, new.password,
-                new.expires_at, new.created_at
+                new.expires_at, new.created_at, limits_json(&new.resources)
             ],
         )?;
         let record = query_instance(&tx, &new.name)?.expect("just inserted");
@@ -392,6 +396,14 @@ impl State {
         let mut stmt = conn.prepare(&format!("SELECT {INSTANCE_COLS} FROM instances ORDER BY name"))?;
         let rows = stmt.query_map([], instance_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Replace an instance's own resource limits.
+    pub fn set_instance_resources(&self, name: &str, resources: &ResourceLimits) -> Result<()> {
+        let changed = self
+            .conn()
+            .execute("UPDATE instances SET resources = ?2 WHERE name = ?1", params![name, limits_json(resources)])?;
+        expect_one(changed, name)
     }
 
     /// Set an instance's status and error (cleared when `error` is `None`).
@@ -681,7 +693,15 @@ fn instance_from_row(r: &Row<'_>) -> rusqlite::Result<InstanceRecord> {
         error: r.get(11)?,
         expires_at: r.get(12)?,
         created_at: r.get(13)?,
+        resources: {
+            let json: String = r.get(14)?;
+            serde_json::from_str(&json).map_err(|e| conversion_error(14, format!("bad resources {json:?}: {e}")))?
+        },
     })
+}
+
+fn limits_json(limits: &ResourceLimits) -> String {
+    serde_json::to_string(limits).expect("limits serialize")
 }
 
 fn job_from_row(r: &Row<'_>) -> rusqlite::Result<ImportJobRecord> {

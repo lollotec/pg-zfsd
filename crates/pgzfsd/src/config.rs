@@ -437,6 +437,9 @@ mod tests {
         assert_eq!(cfg.resources.instance.tasks_max, Some(256));
         assert_eq!(cfg.resources.instance.memory_swap_max.as_deref(), Some("0"));
         assert_eq!(cfg.resources.all_instances.cpu_quota.as_deref(), Some("1200%"));
+        assert_eq!(cfg.resources.templates["billing"].memory_max.as_deref(), Some("4G"));
+        assert_eq!(cfg.resources.effective("billing", &Default::default()).tasks_max, Some(256));
+        assert_eq!(cfg.resources.instance_max.tasks_max, Some(1024));
         // And a key in the wrong table is an error, not ignored.
         let misplaced = example.replace("end = 6999\n", "end = 6999\nkeep_previous = 2\n");
         assert_ne!(misplaced, example);

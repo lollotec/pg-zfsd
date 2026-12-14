@@ -40,8 +40,8 @@ cargo test -p pgzfs --lib                          # CLI client crate
 ```
 
 End-to-end tests (`crates/pgzfsd/tests/e2e_{cluster,ops,recovery,api}.rs`) need `--features e2e`,
-root, real PostgreSQL binaries and a `postgres` OS user; `instances_run_in_scopes_with_limits` also
-needs systemd as PID 1 with cgroup v2 (true on the CI runners, not in most containers). They
+root, real PostgreSQL binaries and a `postgres` OS user; `instances_run_in_scopes_with_limits` and
+`limits_per_template_and_instance_change_live` also need systemd as PID 1 with cgroup v2 (true on the CI runners, not in most containers). They
 **fail rather than skip** when any of these is missing. Binaries come from `PGZFSD_TEST_PG_BIN`, or `/usr/lib/postgresql/$PGZFSD_TEST_PG_MAJOR/bin`
 (default major 18). Under sudo, pass the environment through, as CI does:
 

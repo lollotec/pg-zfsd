@@ -175,7 +175,7 @@ impl<Z: Zfs> Daemon<Z> {
             &self.cfg.instance_listen_addresses,
             &self.cfg.instance_profile,
         );
-        cluster.start_in(&settings, self.start_timeout(), self.instance_scope(&inst.name).as_ref()).await?;
+        cluster.start_in(&settings, self.start_timeout(), self.instance_scope(inst).as_ref()).await?;
 
         // Send a SCRAM verifier, not the password: the plaintext never reaches the server (or
         // its logs).

@@ -134,6 +134,11 @@ impl Client {
         self.call(Method::POST, &format!("/v1/instances/{}/extend", seg(name)), Some(&req)).await
     }
 
+    /// Replace the instance's own resource limits; the daemon applies them to its running server.
+    pub async fn set_resources(&self, name: &str, req: &wire::SetResourcesRequest) -> Result<wire::Instance> {
+        self.call(Method::PUT, &format!("/v1/instances/{}/resources", seg(name)), Some(req)).await
+    }
+
     pub async fn destroy(&self, name: &str) -> Result<()> {
         self.request(Method::DELETE, &format!("/v1/instances/{}", seg(name)), None).await.map(drop)
     }

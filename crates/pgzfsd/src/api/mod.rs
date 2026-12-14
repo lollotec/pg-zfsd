@@ -29,7 +29,7 @@ use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use pgzfs_types::ApiError;
 use tokio_util::sync::CancellationToken;
@@ -81,6 +81,7 @@ pub fn routes<Z: Zfs + 'static>(app: Arc<App<Z>>) -> Router {
         .route("/v1/instances/{name}/refresh", post(refresh_instance::<Z>))
         .route("/v1/instances/{name}/restart", post(restart_instance::<Z>))
         .route("/v1/instances/{name}/extend", post(extend_instance::<Z>))
+        .route("/v1/instances/{name}/resources", put(set_instance_resources::<Z>))
         .with_state(app)
 }
 
@@ -137,6 +138,7 @@ pub fn status_of(e: &Error) -> (StatusCode, &'static str) {
     use StatusCode as S;
     match e {
         Error::InvalidName(_) => (S::BAD_REQUEST, "invalid_name"),
+        Error::InvalidResources(_) => (S::BAD_REQUEST, "invalid_resources"),
         Error::ImportPathOutsideRoot(_) => (S::BAD_REQUEST, "import_path_outside_root"),
         Error::DumpRejected(_) => (S::UNPROCESSABLE_ENTITY, "dump_rejected"),
         Error::NoTemplate(_) => (S::NOT_FOUND, "no_template"),

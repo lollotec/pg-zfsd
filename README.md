@@ -76,6 +76,7 @@ pgzfs refresh <name> --mode origin          # back to the data it was created wi
 pgzfs refresh <name>                        # onto the newest template; same URL
 pgzfs restart <name>...                     # restart in place with the current settings; data kept
 pgzfs restart --all                         # every ready instance, one at a time
+pgzfs limits <name> --memory-max 2G         # change its resource limits live (see below)
 pgzfs rm <name>
 ```
 
@@ -99,9 +100,18 @@ To stop one instance from taking the host's memory, CPU or process slots, set
 `[resources.all_instances]` for all of them together). Each server then runs in its own systemd
 scope, `pgzfsd-instance-<name>.scope` in `pgzfsd-instances.slice`, so `systemd-cgls` and
 `systemctl status pgzfsd-instance-<name>.scope` show it. Hitting the memory limit kills one
-backend, after which Postgres restarts its backends in place; the instance stays up. Limits
-apply at each start, like instance settings: `pgzfs restart` applies a change to running
-instances. See [docs/CONFIG.md](docs/CONFIG.md#resource-limits).
+backend, after which Postgres restarts its backends in place; the instance stays up. The
+config's limits apply at each start, like instance settings: `pgzfs restart` applies a change to
+running instances. `[resources.templates.<name>]` sets defaults per template, and an instance can
+have its own, up to `[resources.instance_max]`:
+
+```bash
+pgzfs create --name big --memory-max 4G --cpu-quota 400%
+pgzfs limits big --memory-max 6G            # applied to the running server, no restart
+pgzfs limits big                            # its own and effective limits
+```
+
+See [docs/CONFIG.md](docs/CONFIG.md#resource-limits).
 
 Users in the socket's group (`listen.unix_group`) may use the API. Configuration is described in
 [docs/CONFIG.md](docs/CONFIG.md); see also `packaging/pgzfsd.service`, the two `.slice` units and `packaging/pgzfsd.sysusers`.

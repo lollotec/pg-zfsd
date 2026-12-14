@@ -24,6 +24,10 @@ pub enum Error {
     PortsExhausted,
     #[error("instance limit reached ({0})")]
     InstanceLimit(usize),
+    /// Resource limits asked for an instance that can't be applied: malformed, above the
+    /// daemon's ceiling, unsuited to the instance's Postgres settings, or not enforced at all.
+    #[error("invalid resource limits: {0}")]
+    InvalidResources(String),
     #[error("invalid state: {0}")]
     InvalidState(String),
     #[error("template requires PostgreSQL {template}, but binaries serve {binaries}")]

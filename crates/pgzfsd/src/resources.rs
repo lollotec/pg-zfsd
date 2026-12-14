@@ -35,9 +35,16 @@ const MEMORY_MARGIN: u64 = 64 << 20;
 pub struct Resources {
     #[serde(default)]
     pub enforcement: Enforcement,
-    /// Limits for each instance's scope.
+    /// Default limits for each instance's scope.
     #[serde(default)]
     pub instance: Limits,
+    /// Per template name: limits over `instance` for that template's instances.
+    #[serde(default)]
+    pub templates: BTreeMap<String, Limits>,
+    /// Ceilings for an instance's own limits, set at create or over the API. Not for the
+    /// config's own tables.
+    #[serde(default)]
+    pub instance_max: Limits,
     /// Limits for `pgzfsd-instances.slice`, i.e. all instances together.
     #[serde(default)]
     pub all_instances: Limits,
@@ -53,31 +60,21 @@ pub enum Enforcement {
     Systemd,
 }
 
-/// A set of cgroup limits, each optional. Values use systemd's syntax.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Limits {
-    /// `MemoryMax`: hard cap; the kernel OOM-kills a process inside the cgroup.
-    pub memory_max: Option<String>,
-    /// `MemoryHigh`: reclaim and throttle above this; nothing is killed.
-    pub memory_high: Option<String>,
-    /// `MemorySwapMax`. For an instance it defaults to `0`.
-    pub memory_swap_max: Option<String>,
-    /// `CPUQuota`, e.g. `200%` for two cores.
-    pub cpu_quota: Option<String>,
-    /// `CPUWeight`, 1–10000: share of CPU under contention (systemd's default is 100).
-    pub cpu_weight: Option<u64>,
-    /// `TasksMax`: processes (and threads), so backends plus Postgres's own workers.
-    pub tasks_max: Option<u64>,
+/// A set of cgroup limits, each optional, in systemd's syntax: the API's
+/// [`pgzfs_types::ResourceLimits`], also the shape of each `[resources.*]` table.
+pub use pgzfs_types::ResourceLimits as Limits;
+
+/// The systemd properties of [`Limits`], and their checks.
+pub trait LimitProperties {
+    /// The systemd properties these limits set, in a fixed order.
+    fn properties(&self) -> Vec<(&'static str, String)>;
+    /// Every value is well formed, and `memory_high` is at most `memory_max`. The error says
+    /// which key is wrong and why; `table` names where it came from.
+    fn check(&self, table: &str) -> std::result::Result<(), String>;
 }
 
-impl Limits {
-    pub fn is_empty(&self) -> bool {
-        self == &Limits::default()
-    }
-
-    /// The systemd properties these limits set, in a fixed order.
-    pub fn properties(&self) -> Vec<(&'static str, String)> {
+impl LimitProperties for Limits {
+    fn properties(&self) -> Vec<(&'static str, String)> {
         let mut props = Vec::new();
         let strings = [
             ("MemoryMax", &self.memory_max),
@@ -99,8 +96,8 @@ impl Limits {
         props
     }
 
-    fn validate(&self, table: &str) -> Result<()> {
-        let bad = |key: &str, why: &str| Error::Config(format!("[resources.{table}] {key}: {why}"));
+    fn check(&self, table: &str) -> std::result::Result<(), String> {
+        let bad = |key: &str, why: &str| format!("{table} {key}: {why}");
         for (key, value) in [
             ("memory_max", &self.memory_max),
             ("memory_high", &self.memory_high),
@@ -121,7 +118,7 @@ impl Limits {
             }
         }
         if let Some(q) = &self.cpu_quota {
-            if !q.strip_suffix('%').and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n > 0) {
+            if parse_quota(q).is_none() {
                 return Err(bad("cpu_quota", &format!("{q:?} is not a percentage of one CPU such as \"200%\"")));
             }
         }
@@ -137,51 +134,96 @@ impl Limits {
     }
 }
 
+/// `200%` → 200.
+fn parse_quota(s: &str) -> Option<u64> {
+    s.strip_suffix('%').and_then(|n| n.parse::<u64>().ok()).filter(|n| *n > 0)
+}
+
 impl Resources {
-    /// Check the limits, and check the instance limits against the Postgres settings every
-    /// instance starts with, so a limit that can't work fails at `--check-config` rather than as
-    /// an instance that never comes up.
+    /// Check the tables, and the limits each template's instances get against the Postgres
+    /// settings every instance starts with, so a limit that can't work fails at `--check-config`
+    /// rather than as an instance that never comes up.
     pub fn validate(&self, profile: &BTreeMap<String, String>) -> Result<()> {
-        self.instance.validate("instance")?;
-        self.all_instances.validate("all_instances")?;
-        if self.enforcement == Enforcement::None && !(self.instance.is_empty() && self.all_instances.is_empty()) {
+        let check = |limits: &Limits, table: &str| limits.check(table).map_err(Error::Config);
+        check(&self.instance, "[resources.instance]")?;
+        check(&self.instance_max, "[resources.instance_max]")?;
+        check(&self.all_instances, "[resources.all_instances]")?;
+        let any_set = !(self.instance.is_empty()
+            && self.instance_max.is_empty()
+            && self.all_instances.is_empty()
+            && self.templates.is_empty());
+        if self.enforcement == Enforcement::None && any_set {
             return Err(Error::Config(
                 "[resources] limits are set but enforcement is \"none\": set enforcement = \"systemd\" \
                  (limits are never silently ignored)"
                     .into(),
             ));
         }
-        if let Some(tasks_max) = self.instance.tasks_max {
-            let needed = postgres_processes(profile);
-            if tasks_max <= needed {
-                return Err(Error::Config(format!(
-                    "[resources.instance] tasks_max = {tasks_max} is too low for [instance_profile]: Postgres may \
-                     run up to {needed} processes (max_connections + autovacuum_worker_slots + max_worker_processes \
-                     + max_wal_senders + io_workers + 10 auxiliary)"
-                )));
-            }
-        }
-        if let (Some(max), Some(shared)) =
-            (self.instance.memory_max.as_deref().and_then(parse_memory), profile.get("shared_buffers"))
-        {
-            if let Some(shared) = parse_pg_memory(shared) {
-                if max < shared.saturating_add(MEMORY_MARGIN) {
-                    return Err(Error::Config(format!(
-                        "[resources.instance] memory_max must exceed shared_buffers ({}) by at least 64M",
-                        profile["shared_buffers"]
-                    )));
-                }
-            }
+        check_against_profile(&self.instance, profile)
+            .map_err(|e| Error::Config(format!("[resources.instance] {e}")))?;
+        for (name, limits) in &self.templates {
+            crate::names::validate_name(name)
+                .map_err(|_| Error::Config(format!("[resources.templates.{name}]: {name:?} is not a template name")))?;
+            let table = format!("[resources.templates.{name}]");
+            check(limits, &table)?;
+            let effective = self.instance.overlay(limits);
+            check(&effective, &format!("{table} over [resources.instance]"))?;
+            check_against_profile(&effective, profile).map_err(|e| Error::Config(format!("{table} {e}")))?;
         }
         Ok(())
     }
 
-    /// The properties of an instance's scope: the configured limits, swap off unless configured,
-    /// and the OOM and kill settings (see [`Scope`]).
-    pub fn instance_scope(&self, name: &str, systemd: &SystemdHost, stop_timeout_secs: u64) -> Scope {
+    /// The defaults for `template`'s instances: `[resources.instance]` overlaid with
+    /// `[resources.templates.<template>]`.
+    pub fn template_defaults(&self, template: &str) -> Limits {
+        match self.templates.get(template) {
+            Some(over) => self.instance.overlay(over),
+            None => self.instance.clone(),
+        }
+    }
+
+    /// The limits an instance of `template` with its `own` limits runs with. Empty without
+    /// enforcement.
+    pub fn effective(&self, template: &str, own: &Limits) -> Limits {
+        match self.enforcement {
+            Enforcement::None => Limits::default(),
+            Enforcement::Systemd => self.template_defaults(template).overlay(own),
+        }
+    }
+
+    /// Check an instance's `own` limits, as given at create or over the API: enforcement is on,
+    /// each value is well formed and at most `[resources.instance_max]`, and together with the
+    /// template's defaults they suit the Postgres settings. Errors are
+    /// [`Error::InvalidResources`].
+    pub fn check_own(&self, template: &str, own: &Limits, profile: &BTreeMap<String, String>) -> Result<()> {
+        if own.is_empty() {
+            return Ok(());
+        }
+        let invalid = Error::InvalidResources;
+        if self.enforcement == Enforcement::None {
+            return Err(invalid(
+                "the daemon runs instances without resource limits ([resources] enforcement is \"none\")".into(),
+            ));
+        }
+        own.check("resources").map_err(invalid)?;
+        above_ceiling(own, &self.instance_max).map_err(invalid)?;
+        let effective = self.effective(template, own);
+        effective.check("resources (with the defaults for the template)").map_err(invalid)?;
+        check_against_profile(&effective, profile).map_err(|e| invalid(format!("resources {e}")))
+    }
+
+    /// The scope an instance's server starts in, with its effective limits, swap off unless
+    /// they set it, and the OOM and kill settings (see [`Scope`]).
+    pub fn instance_scope(
+        &self,
+        name: &str,
+        effective: &Limits,
+        systemd: &SystemdHost,
+        stop_timeout_secs: u64,
+    ) -> Scope {
         let mut properties: Vec<(String, String)> =
-            self.instance.properties().into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
-        if self.instance.memory_swap_max.is_none() {
+            effective.properties().into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        if effective.memory_swap_max.is_none() {
             properties.push(("MemorySwapMax".into(), "0".into()));
         }
         if systemd.version >= OOM_POLICY_SINCE {
@@ -198,6 +240,78 @@ impl Resources {
             properties,
         }
     }
+}
+
+/// Every limit property of a running scope, for `systemctl set-property`: the effective limits,
+/// and for those unset, the value that lifts the limit (swap stays off unless set), so a limit
+/// that was removed stops applying.
+pub fn live_properties(effective: &Limits) -> Vec<String> {
+    let or = |v: &Option<String>, unset: &str| v.clone().unwrap_or_else(|| unset.to_owned());
+    vec![
+        format!("MemoryMax={}", or(&effective.memory_max, "infinity")),
+        format!("MemoryHigh={}", or(&effective.memory_high, "infinity")),
+        format!("MemorySwapMax={}", or(&effective.memory_swap_max, "0")),
+        // An empty value resets CPUQuota and CPUWeight.
+        format!("CPUQuota={}", or(&effective.cpu_quota, "")),
+        format!("CPUWeight={}", effective.cpu_weight.map(|w| w.to_string()).unwrap_or_default()),
+        format!("TasksMax={}", effective.tasks_max.map(|t| t.to_string()).unwrap_or_else(|| "infinity".into())),
+    ]
+}
+
+/// A value of `own` above its ceiling, if any.
+fn above_ceiling(own: &Limits, max: &Limits) -> std::result::Result<(), String> {
+    let over = |key: &str, value: &dyn std::fmt::Display, ceiling: &dyn std::fmt::Display| {
+        Err(format!("resources {key} = {value} is above the daemon's ceiling of {ceiling} ([resources.instance_max])"))
+    };
+    for (key, value, ceiling) in [
+        ("memory_max", &own.memory_max, &max.memory_max),
+        ("memory_high", &own.memory_high, &max.memory_high),
+        ("memory_swap_max", &own.memory_swap_max, &max.memory_swap_max),
+    ] {
+        if let (Some(v), Some(c)) = (value, ceiling) {
+            if parse_memory(v) > parse_memory(c) {
+                return over(key, v, c);
+            }
+        }
+    }
+    if let (Some(v), Some(c)) = (&own.cpu_quota, &max.cpu_quota) {
+        if parse_quota(v) > parse_quota(c) {
+            return over("cpu_quota", v, c);
+        }
+    }
+    for (key, value, ceiling) in
+        [("cpu_weight", own.cpu_weight, max.cpu_weight), ("tasks_max", own.tasks_max, max.tasks_max)]
+    {
+        if let (Some(v), Some(c)) = (value, ceiling) {
+            if v > c {
+                return over(key, &v, &c);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Limits an instance's server can start under: enough processes for the profile's connections
+/// and workers, and more memory than its shared buffers.
+fn check_against_profile(limits: &Limits, profile: &BTreeMap<String, String>) -> std::result::Result<(), String> {
+    if let Some(tasks_max) = limits.tasks_max {
+        let needed = postgres_processes(profile);
+        if tasks_max <= needed {
+            return Err(format!(
+                "tasks_max = {tasks_max} is too low for [instance_profile]: Postgres may run up to {needed} \
+                 processes (max_connections + autovacuum_worker_slots + max_worker_processes + max_wal_senders \
+                 + io_workers + 10 auxiliary)"
+            ));
+        }
+    }
+    if let (Some(max), Some(shared)) =
+        (limits.memory_max.as_deref().and_then(parse_memory), profile.get("shared_buffers"))
+    {
+        if parse_pg_memory(shared).is_some_and(|shared| max < shared.saturating_add(MEMORY_MARGIN)) {
+            return Err(format!("memory_max must exceed shared_buffers ({shared}) by at least 64M"));
+        }
+    }
+    Ok(())
 }
 
 /// `pgzfsd-instance-<name>.scope`. Instance names (`^[a-z][a-z0-9_-]{0,39}$`) are valid unit-name
@@ -290,15 +404,19 @@ impl SystemdHost {
     /// Apply `limits` to `pgzfsd-instances.slice` until the next boot (`set-property --runtime`).
     /// Only the limits that are set are touched, so an operator's drop-ins for the others stand.
     pub async fn apply_slice_limits(&self, limits: &Limits) -> Result<()> {
-        let props = limits.properties();
-        if props.is_empty() {
-            return Ok(());
-        }
-        let mut args = vec!["set-property".to_owned(), "--runtime".into(), INSTANCES_SLICE.into()];
-        args.extend(props.into_iter().map(|(k, v)| format!("{k}={v}")));
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        systemctl(&args).await.map(drop)
+        let props: Vec<String> = limits.properties().into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+        set_properties(INSTANCES_SLICE, &props).await
     }
+}
+
+/// `systemctl set-property --runtime <unit> <props>`: applied at once, kept until the next boot.
+pub async fn set_properties(unit: &str, props: &[String]) -> Result<()> {
+    if props.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["set-property", "--runtime", unit];
+    args.extend(props.iter().map(String::as_str));
+    systemctl(&args).await.map(drop)
 }
 
 /// Stop a unit (a scope left loaded from an earlier start, so its name can be used again).
@@ -380,6 +498,13 @@ impl Scope {
 pub fn unit_of(pid: u32) -> Option<String> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
     unit_in_cgroup_file(&text)
+}
+
+/// Bytes of memory charged to `pid`'s cgroup (`memory.current`), if readable.
+pub fn memory_current(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = text.lines().find_map(|l| l.strip_prefix("0::"))?;
+    std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.current")).ok()?.trim().parse().ok()
 }
 
 fn unit_in_cgroup_file(text: &str) -> Option<String> {
@@ -481,7 +606,8 @@ mod tests {
             instance: limits("memory_max = \"1G\"\ntasks_max = 256"),
             ..Default::default()
         };
-        let scope = r.instance_scope("app-x7k2qa", &SystemdHost { version: 255 }, 30);
+        let effective = r.effective("app", &Limits::default());
+        let scope = r.instance_scope("app-x7k2qa", &effective, &SystemdHost { version: 255 }, 30);
         assert_eq!(scope.unit, "pgzfsd-instance-app-x7k2qa.scope");
         assert_eq!(scope.slice, "pgzfsd-instances.slice");
         let props: Vec<String> = scope.properties.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -497,17 +623,107 @@ mod tests {
             ]
         );
         // systemd 252 scopes don't take OOMPolicy; a configured swap limit replaces the default.
-        let r = Resources { instance: limits("memory_swap_max = \"1G\""), ..r };
-        let scope = r.instance_scope("a", &SystemdHost { version: 252 }, 30);
+        let scope = r.instance_scope("a", &limits("memory_swap_max = \"1G\""), &SystemdHost { version: 252 }, 30);
         assert!(scope.properties.iter().all(|(k, _)| k != "OOMPolicy"));
         assert_eq!(scope.properties.iter().filter(|(k, _)| k == "MemorySwapMax").count(), 1);
         assert!(scope.properties.contains(&("MemorySwapMax".into(), "1G".into())));
     }
 
+    fn systemd_with(toml_text: &str) -> Resources {
+        let mut r: Resources = toml::from_str(toml_text).unwrap();
+        r.enforcement = Enforcement::Systemd;
+        r
+    }
+
+    #[test]
+    fn template_overrides_and_ceilings() {
+        let r = systemd_with(
+            "[instance]\nmemory_max = \"1G\"\ntasks_max = 200\n\
+             [templates.big]\nmemory_max = \"4G\"\ncpu_quota = \"400%\"\n\
+             [instance_max]\nmemory_max = \"8G\"\ncpu_quota = \"800%\"\ntasks_max = 1000\n",
+        );
+        let p = profile(&[("max_connections", "20"), ("shared_buffers", "128MB")]);
+        r.validate(&p).unwrap();
+        let none = Limits::default();
+        assert_eq!(r.effective("app", &none), r.instance);
+        let big = r.effective("big", &none);
+        assert_eq!(
+            (big.memory_max.as_deref(), big.cpu_quota.as_deref(), big.tasks_max),
+            (Some("4G"), Some("400%"), Some(200))
+        );
+        let own = limits("memory_max = \"6G\"\ncpu_weight = 50");
+        let mine = r.effective("big", &own);
+        assert_eq!((mine.memory_max.as_deref(), mine.cpu_weight, mine.tasks_max), (Some("6G"), Some(50), Some(200)));
+        assert_eq!(Resources::default().effective("big", &own), none, "nothing without enforcement");
+
+        // An instance's own values: within the ceilings, well formed, and suited to the profile.
+        r.check_own("big", &own, &p).unwrap();
+        r.check_own("app", &none, &p).unwrap();
+        for (bad, why) in [
+            ("memory_max = \"9G\"", "above the daemon's ceiling of 8G"),
+            ("memory_max = \"infinity\"", "ceiling"),
+            ("cpu_quota = \"1000%\"", "ceiling of 800%"),
+            ("tasks_max = 1001", "ceiling of 1000"),
+            ("tasks_max = 50", "too low for [instance_profile]"),
+            ("memory_max = \"100M\"", "exceed shared_buffers"),
+            ("memory_max = \"lots\"", "not a size"),
+            // Over the template's memory_max of 4G.
+            ("memory_high = \"5G\"", "must not exceed memory_max"),
+        ] {
+            let err = r.check_own("big", &limits(bad), &p).unwrap_err();
+            assert!(matches!(&err, Error::InvalidResources(m) if m.contains(why)), "{bad}: {err}");
+        }
+        let err = Resources::default().check_own("app", &own, &p).unwrap_err();
+        assert!(matches!(&err, Error::InvalidResources(m) if m.contains("enforcement is \"none\"")), "{err}");
+        // No ceiling for a limit means any value.
+        systemd_with("").check_own("app", &limits("memory_max = \"infinity\""), &p).unwrap();
+    }
+
+    #[test]
+    fn template_tables_are_checked() {
+        let p = profile(&[("max_connections", "20"), ("shared_buffers", "128MB")]);
+        for (bad, why) in [
+            ("[templates.Big]\ncpu_weight = 5", "not a template name"),
+            ("[templates.big]\ncpu_weight = 0", "[resources.templates.big] cpu_weight"),
+            ("[templates.big]\ntasks_max = 10", "[resources.templates.big] tasks_max = 10 is too low"),
+            ("[instance]\nmemory_max = \"1G\"\n[templates.big]\nmemory_high = \"2G\"", "over [resources.instance]"),
+            ("[instance_max]\ncpu_quota = \"x\"", "[resources.instance_max] cpu_quota"),
+        ] {
+            let err = systemd_with(bad).validate(&p).unwrap_err().to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        let unenforced: Resources = toml::from_str("[templates.big]\ncpu_weight = 5").unwrap();
+        assert!(unenforced.validate(&p).is_err());
+        let unenforced: Resources = toml::from_str("[instance_max]\ncpu_weight = 5").unwrap();
+        assert!(unenforced.validate(&p).is_err());
+    }
+
+    #[test]
+    fn live_properties_lift_what_is_unset() {
+        assert_eq!(
+            live_properties(&Limits::default()),
+            [
+                "MemoryMax=infinity",
+                "MemoryHigh=infinity",
+                "MemorySwapMax=0",
+                "CPUQuota=",
+                "CPUWeight=",
+                "TasksMax=infinity"
+            ]
+        );
+        let l = limits(
+            "memory_max = \"2G\"\nmemory_swap_max = \"1G\"\ncpu_quota = \"50%\"\ncpu_weight = 20\ntasks_max = 99",
+        );
+        assert_eq!(
+            live_properties(&l),
+            ["MemoryMax=2G", "MemoryHigh=infinity", "MemorySwapMax=1G", "CPUQuota=50%", "CPUWeight=20", "TasksMax=99"]
+        );
+    }
+
     #[test]
     fn systemd_run_arguments() {
         let r = Resources { enforcement: Enforcement::Systemd, ..Default::default() };
-        let scope = r.instance_scope("db", &SystemdHost { version: 255 }, 30);
+        let scope = r.instance_scope("db", &Limits::default(), &SystemdHost { version: 255 }, 30);
         let user = OsUser { name: "postgres".into(), uid: 111, gid: 112 };
         assert_eq!(
             scope.systemd_run_args(&user),

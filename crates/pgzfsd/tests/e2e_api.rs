@@ -159,6 +159,13 @@ async fn lifecycle_through_the_cli() {
     assert!(extended.contains("a expires in 1h59m") || extended.contains("a expires in 2h0m"), "{extended}");
     assert!(cli_err(sock, &["extend", "zz", "2h"]).await.contains("instance_not_found"));
     assert_eq!(cli(sock, &["extend", "a", "0"]).await.unwrap(), "a never expires\n");
+    // Without enforcement, instances have no limits, and none can be set.
+    assert_eq!(cli(sock, &["limits", "a"]).await.unwrap(), "own        none\neffective  none\n");
+    let err = cli_err(sock, &["limits", "a", "--memory-max", "1G"]).await;
+    assert!(err.contains("invalid_resources") && err.contains("enforcement is \"none\""), "{err}");
+    assert!(cli_err(sock, &["create", "--name", "lim", "--tasks-max", "500"]).await.contains("invalid_resources"));
+    assert!(cli_err(sock, &["ls", "lim"]).await.contains("instance_not_found"), "a rejected create made nothing");
+    assert!(cli_err(sock, &["limits", "zz"]).await.contains("instance_not_found"));
     // Restart in place, by name or all ready ones; a failure is reported after the rest.
     assert_eq!(cli(sock, &["restart", "a"]).await.unwrap(), "restarted a\n");
     assert_eq!(cli(sock, &["restart", "--all"]).await.unwrap(), "restarted a\n");

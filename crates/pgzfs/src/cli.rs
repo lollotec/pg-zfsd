@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
 use pgzfs_types::{
-    CreateInstanceRequest, ImportJob, ImportJobSummary, Instance, InstanceStatus, JobStatus, RefreshMode, Template,
+    CreateInstanceRequest, ImportJob, ImportJobSummary, Instance, InstanceStatus, JobStatus, RefreshMode,
+    ResourceLimits, SetResourcesRequest, Template,
 };
 use uuid::Uuid;
 
@@ -61,6 +62,8 @@ pub enum Command {
         /// Print only the DATABASE_URL, for `export DATABASE_URL=$(pgzfs create --print-url)`.
         #[arg(long)]
         print_url: bool,
+        #[command(flatten)]
+        limits: LimitArgs,
     },
     /// List instances, or show one in detail.
     Ls { name: Option<String> },
@@ -89,6 +92,22 @@ pub enum Command {
         #[arg(value_parser = parse_ttl)]
         ttl: u64,
     },
+    /// Show an instance's resource limits, or change its own. A change applies to its running
+    /// server at once, without a restart, and stays with the instance.
+    Limits {
+        name: String,
+        #[command(flatten)]
+        set: LimitArgs,
+        /// Drop one of the instance's own limits (e.g. memory_max), back to the daemon's default.
+        #[arg(long, value_name = "KEY", value_parser = LIMIT_KEYS)]
+        unset: Vec<String>,
+        /// Drop all of the instance's own limits.
+        #[arg(long, conflicts_with = "unset")]
+        reset: bool,
+        /// Lower memory_max even below what the instance uses now.
+        #[arg(long)]
+        force: bool,
+    },
     /// Destroy instances.
     Rm {
         #[arg(required = true)]
@@ -96,6 +115,78 @@ pub enum Command {
     },
     /// Check that the daemon is up.
     Health,
+}
+
+/// The instance's own resource limits (systemd syntax; needs the daemon's
+/// `[resources] enforcement = "systemd"`).
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct LimitArgs {
+    /// Hard memory cap, e.g. 2G (MemoryMax).
+    #[arg(long, value_name = "SIZE")]
+    pub memory_max: Option<String>,
+    /// Throttle above this, e.g. 1536M (MemoryHigh).
+    #[arg(long, value_name = "SIZE")]
+    pub memory_high: Option<String>,
+    /// Swap allowed, e.g. 0 (MemorySwapMax).
+    #[arg(long, value_name = "SIZE")]
+    pub memory_swap_max: Option<String>,
+    /// CPU cap as a percentage of one CPU, e.g. 200% (CPUQuota).
+    #[arg(long, value_name = "PERCENT")]
+    pub cpu_quota: Option<String>,
+    /// CPU share under contention, 1-10000 (CPUWeight).
+    #[arg(long, value_name = "WEIGHT")]
+    pub cpu_weight: Option<u64>,
+    /// Most processes, e.g. 300 (TasksMax).
+    #[arg(long, value_name = "N")]
+    pub tasks_max: Option<u64>,
+}
+
+impl From<LimitArgs> for ResourceLimits {
+    fn from(a: LimitArgs) -> Self {
+        ResourceLimits {
+            memory_max: a.memory_max,
+            memory_high: a.memory_high,
+            memory_swap_max: a.memory_swap_max,
+            cpu_quota: a.cpu_quota,
+            cpu_weight: a.cpu_weight,
+            tasks_max: a.tasks_max,
+        }
+    }
+}
+
+const LIMIT_KEYS: [&str; 6] = ["memory_max", "memory_high", "memory_swap_max", "cpu_quota", "cpu_weight", "tasks_max"];
+
+/// `limits` without `key`.
+fn without(mut limits: ResourceLimits, key: &str) -> ResourceLimits {
+    match key {
+        "memory_max" => limits.memory_max = None,
+        "memory_high" => limits.memory_high = None,
+        "memory_swap_max" => limits.memory_swap_max = None,
+        "cpu_quota" => limits.cpu_quota = None,
+        "cpu_weight" => limits.cpu_weight = None,
+        "tasks_max" => limits.tasks_max = None,
+        _ => unreachable!("clap allows only LIMIT_KEYS"),
+    }
+    limits
+}
+
+/// `memory_max=2G tasks_max=300`, or `none`.
+fn limits_text(limits: &ResourceLimits) -> String {
+    let value = serde_json::to_value(limits).expect("limits serialize");
+    let pairs: Vec<String> = LIMIT_KEYS
+        .iter()
+        .filter_map(|k| {
+            value.get(*k).map(|v| match v.as_str() {
+                Some(s) => format!("{k}={s}"),
+                None => format!("{k}={v}"),
+            })
+        })
+        .collect();
+    if pairs.is_empty() {
+        "none".into()
+    } else {
+        pairs.join(" ")
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -204,8 +295,9 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> anyhow::Result<()> {
             }
             write_templates(out, &list)?;
         }
-        Command::Create { template, name, ttl, print_url } => {
-            let inst = client.create(&CreateInstanceRequest { template, name, ttl_secs: ttl }).await?;
+        Command::Create { template, name, ttl, print_url, limits } => {
+            let req = CreateInstanceRequest { template, name, ttl_secs: ttl, resources: limits.into() };
+            let inst = client.create(&req).await?;
             write_instance_result(out, &inst, json, print_url)?;
         }
         Command::Ls { name: Some(name) } => {
@@ -265,6 +357,22 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> anyhow::Result<()> {
                 at => writeln!(out, "{} expires {}", inst.name, expiry(at))?,
             }
         }
+        Command::Limits { name, set, unset, reset, force } => {
+            let set = ResourceLimits::from(set);
+            let inst = client.instance(&name).await?;
+            let inst = if set.is_empty() && unset.is_empty() && !reset {
+                inst
+            } else {
+                let own = if reset { ResourceLimits::default() } else { inst.resources };
+                let own = unset.iter().fold(own, |own, key| without(own, key)).overlay(&set);
+                client.set_resources(&name, &SetResourcesRequest { resources: own, force }).await?
+            };
+            if json {
+                return print_json(out, &inst);
+            }
+            writeln!(out, "own        {}", limits_text(&inst.resources))?;
+            writeln!(out, "effective  {}", limits_text(&inst.effective_resources))?;
+        }
         Command::Rm { names } => {
             for name in names {
                 client.destroy(&name).await.with_context(|| format!("destroying {name}"))?;
@@ -321,6 +429,7 @@ fn write_instance(out: &mut dyn Write, i: &Instance) -> anyhow::Result<()> {
         ("expires", expiry(i.expires_at)),
         ("created", ago(i.created_at)),
         ("restarts", i.restart_attempts.to_string()),
+        ("limits", limits_text(&i.effective_resources)),
     ];
     for (k, v) in rows {
         writeln!(out, "{k:<9} {v}")?;
@@ -437,6 +546,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn limits_arguments() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["pgzfs"], args].concat()).map(|c| c.command);
+        let Ok(Command::Create { limits, .. }) = parse(&["create", "--memory-max", "2G", "--tasks-max", "300"]) else {
+            panic!("create with limits")
+        };
+        let limits = ResourceLimits::from(limits);
+        assert_eq!((limits.memory_max.as_deref(), limits.tasks_max), (Some("2G"), Some(300)));
+        assert_eq!(limits_text(&limits), "memory_max=2G tasks_max=300");
+        assert_eq!(limits_text(&ResourceLimits::default()), "none");
+        assert_eq!(without(limits, "memory_max").memory_max, None);
+        let Ok(Command::Limits { unset, reset, force, .. }) =
+            parse(&["limits", "a", "--unset", "cpu_quota", "--unset", "tasks_max", "--force"])
+        else {
+            panic!("limits")
+        };
+        assert_eq!((unset, reset, force), (vec!["cpu_quota".to_owned(), "tasks_max".to_owned()], false, true));
+        assert!(parse(&["limits", "a", "--unset", "io_weight"]).is_err());
+        assert!(parse(&["limits", "a", "--unset", "cpu_quota", "--reset"]).is_err());
+        assert!(parse(&["limits", "a", "--cpu-weight", "x"]).is_err());
+    }
+
+    #[test]
     fn ttls() {
         assert_eq!(parse_ttl("0"), Ok(0));
         assert_eq!(parse_ttl("90"), Ok(90));
@@ -474,6 +605,8 @@ mod tests {
             created_at: 0,
             restart_attempts: 0,
             error: None,
+            resources: Default::default(),
+            effective_resources: Default::default(),
         };
         let run = |inst: &Instance, json: bool, print_url: bool| {
             let mut out = Vec::new();

@@ -15,7 +15,7 @@ use crate::pg::binaries::PgBinaries;
 use crate::pg::cluster::{Cluster, ClusterLayout};
 use crate::pg::runas::OsUser;
 use crate::pg::settings;
-use crate::resources::{Enforcement, Scope, SystemdHost};
+use crate::resources::{Enforcement, Limits, Scope, SystemdHost};
 use crate::state::{InstanceRecord, State};
 use crate::zfs::Zfs;
 use crate::{names, Error, Result};
@@ -205,10 +205,18 @@ impl<Z: Zfs> Daemon<Z> {
         settings::render_ident(&self.cfg.os_user)
     }
 
-    /// The scope `name`'s server starts in, if instances run in scopes.
-    pub fn instance_scope(&self, name: &str) -> Option<Scope> {
+    /// The limits `inst`'s server runs with: the defaults for its template, overlaid with its
+    /// own. Empty without enforcement.
+    pub fn effective_resources(&self, inst: &InstanceRecord) -> Limits {
+        self.cfg.resources.effective(&inst.template_name, &inst.resources)
+    }
+
+    /// The scope `inst`'s server starts in, with its effective limits, if instances run in
+    /// scopes.
+    pub fn instance_scope(&self, inst: &InstanceRecord) -> Option<Scope> {
         let host = self.systemd.as_ref()?;
-        Some(self.cfg.resources.instance_scope(name, host, self.cfg.pg_stop_timeout_secs))
+        let effective = self.effective_resources(inst);
+        Some(self.cfg.resources.instance_scope(&inst.name, &effective, host, self.cfg.pg_stop_timeout_secs))
     }
 
     pub(crate) fn start_timeout(&self) -> Duration {

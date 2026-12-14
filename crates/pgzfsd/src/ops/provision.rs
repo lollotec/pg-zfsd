@@ -55,6 +55,7 @@ impl<Z: Zfs> Daemon<Z> {
             .or_else(|| self.cfg.default_template.clone())
             .ok_or_else(|| Error::NoTemplate("(none given and no default_template configured)".into()))?;
         names::validate_name(&template_name)?;
+        self.cfg.resources.check_own(&template_name, &req.resources, &self.cfg.instance_profile)?;
         let ttl = req.ttl_secs.or(self.cfg.default_ttl_secs).filter(|t| *t > 0);
         let _slot = self.provision_slots.acquire().await.expect("semaphore never closed");
 
@@ -74,6 +75,7 @@ impl<Z: Zfs> Daemon<Z> {
                 password: names::generate_password(),
                 expires_at: ttl.map(|t| now.saturating_add(t as i64)),
                 created_at: now,
+                resources: req.resources.clone(),
             }
         };
 
