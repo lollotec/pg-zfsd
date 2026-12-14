@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::resources::Resources;
 use crate::{Error, Result};
 
 /// The oldest PostgreSQL major version supported, for the binaries the daemon runs (dumps made
@@ -99,6 +100,9 @@ pub struct Config {
     pub auth: Auth,
     #[serde(default)]
     pub zfs: ZfsBackend,
+    /// Per-instance resource limits through systemd scopes.
+    #[serde(default)]
+    pub resources: Resources,
 }
 
 /// Which ZFS implementation to use.
@@ -257,6 +261,7 @@ impl Config {
                 )));
             }
         }
+        self.resources.validate(&self.instance_profile)?;
         Ok(())
     }
 
@@ -397,6 +402,7 @@ mod tests {
         assert_eq!(cfg.listen.unix_group.as_deref(), Some("pgzfsd"));
         assert!(cfg.listen.tcp.is_empty());
         assert_eq!((cfg.template_encoding.as_str(), cfg.template_locale.as_str()), ("UTF8", "C.UTF-8"));
+        assert_eq!(cfg.resources, crate::resources::Resources::default());
     }
 
     /// Every commented setting in the example, uncommented where it stands, must land in the
@@ -427,6 +433,10 @@ mod tests {
         assert_eq!(cfg.listen.tcp, ["127.0.0.1:7432".parse().unwrap(), "[::1]:7432".parse().unwrap()]);
         assert_eq!(cfg.auth.token_sha256.len(), 1);
         assert_eq!(cfg.zfs, ZfsBackend::Cli {});
+        assert_eq!(cfg.resources.enforcement, crate::resources::Enforcement::Systemd);
+        assert_eq!(cfg.resources.instance.tasks_max, Some(256));
+        assert_eq!(cfg.resources.instance.memory_swap_max.as_deref(), Some("0"));
+        assert_eq!(cfg.resources.all_instances.cpu_quota.as_deref(), Some("1200%"));
         // And a key in the wrong table is an error, not ignored.
         let misplaced = example.replace("end = 6999\n", "end = 6999\nkeep_previous = 2\n");
         assert_ne!(misplaced, example);
@@ -453,6 +463,19 @@ mod tests {
             let text = format!("{bad}\n{base}");
             assert!(Config::parse(&text).is_err(), "{bad}");
         }
+        for bad in [
+            // Limits without enforcement.
+            "[resources.instance]\nmemory_max = \"1G\"\n",
+            // Fewer tasks than the default profile's 50 connections need.
+            "[resources]\nenforcement = \"systemd\"\n[resources.instance]\ntasks_max = 64\n",
+            "[resources]\nenforcement = \"cgroupfs\"\n",
+            "[resources.instance]\nio_weight = 10\n",
+        ] {
+            assert!(Config::parse(&format!("{base}\n{bad}")).is_err(), "{bad}");
+        }
+        let limited =
+            format!("{base}\n[resources]\nenforcement = \"systemd\"\n[resources.instance]\ntasks_max = 128\n");
+        assert_eq!(Config::parse(&limited).unwrap().resources.instance.tasks_max, Some(128));
         let ok = format!("hba_allowed_cidrs = [\"10.0.0.0/8\", \"fd00::/8\"]\n{base}");
         Config::parse(&ok).unwrap();
     }

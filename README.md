@@ -23,7 +23,7 @@ Configuration is described in [docs/CONFIG.md](docs/CONFIG.md).
 | `crates/pgzfsd` | the daemon (lib + bin) |
 | `crates/pgzfs` | CLI client |
 | `crates/pgzfs-types` | API request/response types shared by both |
-| `packaging/` | systemd unit, example config |
+| `packaging/` | systemd units, example config |
 | `scripts/zfs-integration.sh` | runs the tests against real ZFS on a throwaway pool |
 | `scripts/package-release.sh` | builds the release tarball into `dist/` |
 
@@ -38,7 +38,7 @@ sudo install -m 0755 target/release/pgzfsd target/release/pgzfs /usr/local/bin/
 sudo install -D -m 0644 packaging/pgzfsd.sysusers /usr/lib/sysusers.d/pgzfsd.conf
 sudo systemd-sysusers
 sudo install -D -m 0640 packaging/config.example.toml /etc/pgzfsd/config.toml
-sudo install -m 0644 packaging/pgzfsd.service /etc/systemd/system/
+sudo install -m 0644 packaging/pgzfsd.service packaging/pgzfsd.slice packaging/pgzfsd-instances.slice /etc/systemd/system/
 ```
 
 Or use a release tarball instead of building: each `v*` tag has a GitHub release with
@@ -94,8 +94,17 @@ servers as they are, so a change reaches new instances at once and existing ones
 start: run `pgzfs restart <name>` (or `--all`) to apply it now. Connected clients are
 disconnected. A restart also recovers a `failed` instance whose data is still there.
 
+To stop one instance from taking the host's memory, CPU or process slots, set
+`[resources] enforcement = "systemd"` and limits in `[resources.instance]` (and optionally
+`[resources.all_instances]` for all of them together). Each server then runs in its own systemd
+scope, `pgzfsd-instance-<name>.scope` in `pgzfsd-instances.slice`, so `systemd-cgls` and
+`systemctl status pgzfsd-instance-<name>.scope` show it. Hitting the memory limit kills one
+backend, after which Postgres restarts its backends in place; the instance stays up. Limits
+apply at each start, like instance settings: `pgzfs restart` applies a change to running
+instances. See [docs/CONFIG.md](docs/CONFIG.md#resource-limits).
+
 Users in the socket's group (`listen.unix_group`) may use the API. Configuration is described in
-[docs/CONFIG.md](docs/CONFIG.md); see also `packaging/pgzfsd.service` and `packaging/pgzfsd.sysusers`.
+[docs/CONFIG.md](docs/CONFIG.md); see also `packaging/pgzfsd.service`, the two `.slice` units and `packaging/pgzfsd.sysusers`.
 
 ## Development
 

@@ -40,8 +40,9 @@ cargo test -p pgzfs --lib                          # CLI client crate
 ```
 
 End-to-end tests (`crates/pgzfsd/tests/e2e_{cluster,ops,recovery,api}.rs`) need `--features e2e`,
-root, real PostgreSQL binaries and a `postgres` OS user. They **fail rather than skip** when any
-of these is missing. Binaries come from `PGZFSD_TEST_PG_BIN`, or `/usr/lib/postgresql/$PGZFSD_TEST_PG_MAJOR/bin`
+root, real PostgreSQL binaries and a `postgres` OS user; `instances_run_in_scopes_with_limits` also
+needs systemd as PID 1 with cgroup v2 (true on the CI runners, not in most containers). They
+**fail rather than skip** when any of these is missing. Binaries come from `PGZFSD_TEST_PG_BIN`, or `/usr/lib/postgresql/$PGZFSD_TEST_PG_MAJOR/bin`
 (default major 18). Under sudo, pass the environment through, as CI does:
 
 ```bash
@@ -74,6 +75,8 @@ In `crates/pgzfsd/src`:
 - `pg/`: initdb, `pg_ctl` start/stop escalation, liveness via `postmaster.pid` + `/proc`,
   run-as-`postgres`, settings rendering, SQL quoting, `pg_restore --list` TOC filtering.
 - `state/`: SQLite (rusqlite, WAL), migrations in `state/migrations/` applied via `user_version`.
+- `resources.rs`: `[resources]` limits; with `enforcement = "systemd"`, `Cluster::start_in` runs
+  `pg_ctl` under `systemd-run --scope` so each postmaster is born in `pgzfsd-instance-<name>.scope`.
 - `supervisor.rs`: health loop and restart backoff; `api/`: axum routers (Unix socket with no auth, TCP with bearer tokens).
 
 Invariants that span files. Don't break them:

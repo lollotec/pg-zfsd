@@ -11,6 +11,7 @@ pub mod ops;
 pub mod pg;
 pub mod ports;
 pub mod procfs;
+pub mod resources;
 pub mod state;
 pub mod supervisor;
 pub mod systemd;

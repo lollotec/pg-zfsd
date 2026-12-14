@@ -161,6 +161,58 @@ keeping their data. New instances get it straight away.
 | `[pool_root_props]` | `compression = "lz4"`, `atime = "off"` | ZFS properties set on `pool_root` when the daemon creates it (not on an existing one); datasets below inherit them. Setting the table replaces the defaults |
 | `[zfs]` `backend` | `cli` | `cli` runs the `zfs` command. `fake`, with `root = "<dir>"`, uses directories instead of datasets (no copy-on-write), for development and tests only. A non-empty `root` without the fake pool's `meta.json` is refused, since opening a fake pool deletes directories it doesn't know |
 
+### Resource limits
+
+| Key | Default | Purpose |
+|---|---|---|
+| `[resources]` `enforcement` | `none` | `systemd`: each instance's server runs in its own systemd scope, `pgzfsd-instance-<name>.scope` in `pgzfsd-instances.slice`, with the limits below. `none`: no scopes and no limits; no limit may then be set |
+| `[resources.instance]` `memory_max` | unset | `MemoryMax` of each instance's scope. Above it the kernel OOM-kills one process in the scope: a backend, never the postmaster, after which Postgres restarts its backends in place and the instance stays up |
+| `[resources.instance]` `memory_high` | unset | `MemoryHigh`: reclaim and throttle above this; nothing is killed. At most `memory_max` |
+| `[resources.instance]` `memory_swap_max` | `"0"` under systemd | `MemorySwapMax`. Swap is off for instances unless set |
+| `[resources.instance]` `cpu_quota` | unset | `CPUQuota`, a percentage of one CPU: `"200%"` is at most two CPUs. Above it the server is throttled |
+| `[resources.instance]` `cpu_weight` | unset | `CPUWeight`, 1–10000: the share of CPU under contention (systemd's default is 100) |
+| `[resources.instance]` `tasks_max` | unset | `TasksMax`: processes. At the limit Postgres refuses new connections; existing ones carry on |
+| `[resources.all_instances]` | unset | The same keys, for `pgzfsd-instances.slice`: all instances together |
+
+Sizes are bytes with an optional `K`, `M`, `G` or `T` suffix (base 1024), or `"infinity"`. Every
+limit is unset by default; set them for your hosts. For example:
+
+```toml
+[resources]
+enforcement = "systemd"
+
+[resources.instance]
+memory_max = "1G"
+memory_high = "768M"
+cpu_quota = "200%"
+tasks_max = 256
+
+[resources.all_instances]
+memory_max = "48G"
+cpu_quota = "1200%"
+```
+
+`systemd` needs systemd 252 or later as PID 1, the unified cgroup v2 hierarchy with the
+`memory`, `cpu` and `pids` controllers, and `systemd-run` and `systemctl` on the `PATH`. These are
+checked by `--check-config` and at startup; if any is missing the daemon refuses to start rather
+than run instances without limits. Containers and hosts without systemd use `none`.
+
+Instance limits are applied each time an instance's server starts, like `[instance_profile]`:
+restarting the daemon leaves running servers, and their scopes, as they are. After a change,
+`pgzfs restart <name>` (or `--all`) applies it. A server that was started while enforcement was
+`none` keeps running outside any scope after the switch; startup reconciliation reports it as
+unconfined, and `pgzfs restart` confines it.
+
+`[resources.all_instances]` is applied to `pgzfsd-instances.slice` when the daemon starts, with
+`systemctl set-property --runtime`, which lasts until the next boot. Only the limits that are set
+are applied, so removing one from the config takes effect at the next boot (or run
+`systemctl set-property --runtime pgzfsd-instances.slice MemoryMax=infinity`, say).
+
+IO limits are not offered: on ZFS, writes are issued by ZFS's own kernel threads and reads are
+served mostly from the ARC, neither charged to the instance's cgroup, so systemd's IO settings
+have little effect. Disk space is bounded by `instance_refquota`. The ARC is not charged to the
+scope's memory either: `memory_max` bounds Postgres's own memory, not the cache.
+
 ### API
 
 | Key | Default | Purpose |
@@ -199,3 +251,12 @@ When the file is loaded, the daemon (and `--check-config`) refuses it if:
 - `max_concurrent_provisions` is 0;
 - `listen.tcp` lists an address that is not an IP address and port, or lists one twice;
 - `listen.tcp` lists any address without any `auth.token_sha256`, or a digest is not 64 hex characters.
+- a `[resources]` limit is not valid (a size, a percentage such as `"200%"`, a weight from 1 to
+  10000, at least 1 task), or `memory_high` exceeds `memory_max`;
+- a `[resources]` limit is set while `enforcement` is `none`;
+- `[resources.instance]` `tasks_max` does not exceed the processes `[instance_profile]` allows:
+  `max_connections + autovacuum_worker_slots + max_worker_processes + max_wal_senders + io_workers + 10`,
+  with PostgreSQL's defaults for settings the profile leaves out;
+- `[resources.instance]` `memory_max` is less than `shared_buffers` plus 64M.
+
+With `enforcement = "systemd"`, `--check-config` and startup also check the host (see Resource limits).
