@@ -525,6 +525,48 @@ async fn foreign_dataset_of_the_same_name_is_never_touched() {
     env.assert_no_servers();
 }
 
+/// A create killed while destroying a leftover at its name: reconciliation undoes the
+/// `provisioning` row without touching the leftover (it is not tagged with the row's id) and
+/// reports it as an orphan, and the next create of the name clears it and succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_killed_while_clearing_a_leftover() {
+    let mut env = Env::new(18300, "", "").await;
+    env.make_dump("seven.dump", SHOP_V2).await;
+    env.import("app", "seven.dump").await.unwrap();
+    let d = Arc::clone(env.d());
+    d.provision(&req(Some("a"))).await.unwrap();
+    env.tamper("DELETE FROM instances WHERE name = 'a'");
+    let ds = d.instance_dataset("a");
+
+    Faults::set(&env.faults.pause_before_destroy, true);
+    let task = tokio::spawn({
+        let d = Arc::clone(&d);
+        async move { d.provision(&req(Some("a"))).await }
+    });
+    env.faults.destroy_paused.notified().await;
+    task.abort();
+    let _ = task.await;
+    Faults::set(&env.faults.pause_before_destroy, false);
+    assert_eq!(status(&env, "a"), InstanceStatus::Provisioning);
+
+    drop(d);
+    env.restart().await;
+    let d = env.d();
+    let report = d.recover().await.unwrap();
+    assert_eq!(report.provisions_undone, ["a"]);
+    assert_eq!(report.orphans, std::slice::from_ref(&ds));
+    assert!(report.failed.is_empty() && report.errors.is_empty(), "{report:?}");
+    assert!(d.state.instance("a").unwrap().is_none());
+    assert_eq!(env.datasets("instances").await, std::slice::from_ref(&ds));
+
+    let p = d.provision(&req(Some("a"))).await.unwrap();
+    assert!(p.created);
+    assert_eq!(d.zfs.prop(&ds, props::ID).await, Some(p.instance.id.to_string()));
+    assert_eq!(count_items(&connect(&p.database_url).await.unwrap()).await, 7);
+    d.destroy("a").await.unwrap();
+    env.assert_no_servers();
+}
+
 /// `zfs create` and `zfs clone` can succeed without mounting the new dataset (and exit 0).
 /// Nothing is written into it unmounted: it gets one `zfs mount`, or the import or provision
 /// fails and the dataset is destroyed.

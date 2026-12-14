@@ -142,7 +142,7 @@ and `ident_file` are always set by the daemon and cannot be overridden here.
 | Key | Default | Purpose |
 |---|---|---|
 | `keep_previous` | `1` | Previous templates kept per name, beyond those still in use by instances |
-| `orphan_policy` | `warn` | `warn` or `destroy`: what to do with tagged datasets that have no row in state |
+| `orphan_policy` | `warn` | `warn` or `destroy`: what startup reconciliation does with tagged datasets that have no row in state. A create always clears such a leftover at the name it provisions |
 | `reap_interval_secs` | `60` | How often expired instances are destroyed |
 | `health_interval_secs` | `10` | How often the supervisor checks instances |
 | `max_restart_attempts` | `5` | Supervisor restarts before an instance is marked `failed` (until refreshed) |

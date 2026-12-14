@@ -98,9 +98,9 @@ impl<Z: Zfs> Daemon<Z> {
         self.zfs.clones_of(&template.snapshot).await.map(drop)
     }
 
-    /// Clone `template` into `inst`'s dataset (which must not exist) and start it. On failure,
-    /// undoes only what this call created: if the clone itself fails (for example because a
-    /// dataset of that name already exists), nothing is destroyed.
+    /// Clone `template` into `inst`'s dataset (which must not exist: provision clears leftovers
+    /// first) and start it. On failure, undoes only what this call created: if the clone itself
+    /// fails (for example because a dataset of that name already exists), nothing is destroyed.
     pub(crate) async fn clone_and_start(
         &self,
         inst: &InstanceRecord,

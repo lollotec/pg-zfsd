@@ -16,6 +16,10 @@ pub enum Error {
     InstanceNotFound(String),
     #[error("instance {0:?} already exists")]
     InstanceExists(String),
+    /// A dataset already sits where a new instance's would go, and it is not a leftover pgzfsd
+    /// may remove: it carries no `pgzfsd` instance tags.
+    #[error("dataset {0} already exists and is not managed by pgzfsd")]
+    DatasetExists(String),
     #[error("no free port in the configured range")]
     PortsExhausted,
     #[error("instance limit reached ({0})")]
