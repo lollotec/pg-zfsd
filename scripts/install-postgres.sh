@@ -15,6 +15,15 @@ if [ "$major" -lt 18 ]; then
 fi
 
 export DEBIAN_FRONTEND=noninteractive
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    # GitHub's runner images ship apt sources for packages.microsoft.com, which we don't use.
+    # That repository intermittently answers 403, which makes apt-get update exit 100 and fails
+    # the job, so turn those sources off. apt ignores files with a .disabled suffix.
+    grep -lsr 'packages\.microsoft\.com' /etc/apt/sources.list.d/ | while read -r f; do
+        echo "disabling apt source $f"
+        mv "$f" "$f.disabled"
+    done || true
+fi
 apt-get update -q
 apt-get install -y -q postgresql-common
 /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
