@@ -109,6 +109,13 @@ end = {port_end}
         self.daemon = Some(Arc::new(d));
     }
 
+    /// Change the config used from the next [`Env::restart`] on: replace `from` (which must be
+    /// in it) with `to`.
+    pub fn edit_config(&mut self, from: &str, to: &str) {
+        assert!(self.config.contains(from), "{from:?} not in the config");
+        self.config = self.config.replace(from, to);
+    }
+
     /// Run SQL directly against the state database, behind the daemon's back.
     pub fn tamper(&self, sql: &str) {
         let conn = rusqlite::Connection::open(self.root.path().join("state/state.db")).unwrap();

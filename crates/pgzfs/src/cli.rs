@@ -73,6 +73,16 @@ pub enum Command {
         #[arg(long)]
         print_url: bool,
     },
+    /// Restart instances' servers in place, keeping their data, to apply the daemon's current
+    /// instance settings. Connected clients are disconnected. Also recovers a failed instance
+    /// whose data is still there.
+    Restart {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        names: Vec<String>,
+        /// Restart every ready instance, one at a time.
+        #[arg(long)]
+        all: bool,
+    },
     /// Set an instance to expire TTL from now (0 = never).
     Extend {
         name: String,
@@ -215,6 +225,35 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> anyhow::Result<()> {
         Command::Refresh { name, mode, print_url } => {
             let inst = client.refresh(&name, mode.into()).await?;
             write_instance_result(out, &inst, json, print_url)?;
+        }
+        Command::Restart { names, all } => {
+            let names = if all {
+                let list = client.instances().await?;
+                list.into_iter().filter(|i| i.status == InstanceStatus::Ready).map(|i| i.name).collect()
+            } else {
+                names
+            };
+            let (mut restarted, mut failed) = (Vec::new(), Vec::new());
+            for name in names {
+                match client.restart(&name).await {
+                    Ok(inst) => {
+                        if !json {
+                            writeln!(out, "restarted {name}")?;
+                        }
+                        restarted.push(inst);
+                    }
+                    // Keep going: one instance that can't start shouldn't hold back the rest.
+                    Err(e) => failed.push(format!("{name}: {e}")),
+                }
+            }
+            if json {
+                print_json(out, &restarted)?;
+            } else if restarted.is_empty() && failed.is_empty() {
+                writeln!(out, "no ready instances")?;
+            }
+            if !failed.is_empty() {
+                bail!("could not restart {}", failed.join("; "));
+            }
         }
         Command::Extend { name, ttl } => {
             let inst = client.extend(&name, ttl).await?;
@@ -458,6 +497,15 @@ mod tests {
         inst.status = InstanceStatus::Stopped;
         inst.error = None;
         assert_eq!(run(&inst, false, true).1, Err(r#"instance "pr-1" is stopped, not ready"#.into()));
+    }
+
+    #[test]
+    fn restart_takes_names_or_all() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["pgzfs", "restart"], args].concat()).map(|c| c.command);
+        assert!(matches!(parse(&["a", "b"]), Ok(Command::Restart { names, all: false }) if names == ["a", "b"]));
+        assert!(matches!(parse(&["--all"]), Ok(Command::Restart { names, all: true }) if names.is_empty()));
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["a", "--all"]).is_err());
     }
 
     #[test]

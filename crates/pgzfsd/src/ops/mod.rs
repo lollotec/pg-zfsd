@@ -9,3 +9,4 @@ pub mod provision;
 pub mod reaper;
 pub mod reconcile;
 pub mod refresh;
+pub mod restart;

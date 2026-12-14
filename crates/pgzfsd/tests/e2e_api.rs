@@ -159,8 +159,18 @@ async fn lifecycle_through_the_cli() {
     assert!(extended.contains("a expires in 1h59m") || extended.contains("a expires in 2h0m"), "{extended}");
     assert!(cli_err(sock, &["extend", "zz", "2h"]).await.contains("instance_not_found"));
     assert_eq!(cli(sock, &["extend", "a", "0"]).await.unwrap(), "a never expires\n");
+    // Restart in place, by name or all ready ones; a failure is reported after the rest.
+    assert_eq!(cli(sock, &["restart", "a"]).await.unwrap(), "restarted a\n");
+    assert_eq!(cli(sock, &["restart", "--all"]).await.unwrap(), "restarted a\n");
+    let restarted: Vec<Instance> =
+        serde_json::from_str(&cli(sock, &["--json", "restart", "a"]).await.unwrap()).unwrap();
+    assert_eq!((restarted.len(), restarted[0].status), (1, InstanceStatus::Ready));
+    let err = cli_err(sock, &["restart", "zz", "a"]).await;
+    assert!(err.starts_with("could not restart zz: ") && err.contains("instance_not_found"), "{err}");
+    assert_eq!(count_items(&connect(url).await.unwrap()).await, 3);
     assert_eq!(cli(sock, &["rm", "a"]).await.unwrap(), "destroyed a\n");
     assert!(cli_err(sock, &["ls", "a"]).await.contains("instance_not_found"));
+    assert_eq!(cli(sock, &["restart", "--all"]).await.unwrap(), "no ready instances\n");
     assert_eq!(cli(sock, &["ls"]).await.unwrap(), "NAME  STATUS  TEMPLATE  PORT  EXPIRES\n");
 
     api.stop.cancel();

@@ -564,3 +564,101 @@ async fn new_datasets_are_mounted_before_use() {
     }
     env.assert_no_servers();
 }
+
+async fn work_mem(url: &str) -> String {
+    connect(url).await.unwrap().query_one("SHOW work_mem", &[]).await.unwrap().get(0)
+}
+
+/// A daemon restart leaves servers on their old settings; `restart` applies the current ones
+/// and keeps the data. An interrupted restart is finished by the supervisor; a failed one leaves
+/// the instance `failed` until a restart that works.
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_applies_settings_keeps_data_and_recovers() {
+    let profile = |mem: &str| format!("[instance_profile]\nshared_buffers = \"16MB\"\nwork_mem = \"{mem}\"\n");
+    let mut env = Env::new(17900, "", &profile("4MB")).await;
+    env.make_dump("seven.dump", SHOP_V2).await;
+    env.import("app", "seven.dump").await.unwrap();
+    let d = Arc::clone(env.d());
+    let a = d.provision(&req(Some("a"))).await.unwrap();
+    let b = d.provision(&req(Some("b"))).await.unwrap();
+    connect(&a.database_url).await.unwrap().execute("INSERT INTO items (name) VALUES ('kept')", &[]).await.unwrap();
+    drop(d);
+
+    // New settings, then a daemon restart: running servers are adopted as they are.
+    env.edit_config(&profile("4MB"), &profile("8MB"));
+    env.restart().await;
+    let d = Arc::clone(env.d());
+    assert_eq!(d.recover().await.unwrap().adopted, ["a", "b"]);
+    assert_eq!(work_mem(&a.database_url).await, "4MB");
+
+    // Restart: same URL, new settings, data kept, a different postmaster.
+    let pid = env.cluster_of("a").await.running_pid().unwrap();
+    let row = d.restart("a").await.unwrap();
+    assert_eq!((row.status, row.restart_attempts, row.port), (InstanceStatus::Ready, 0, a.instance.port));
+    assert_eq!(work_mem(&a.database_url).await, "8MB");
+    assert_eq!(count_items(&connect(&a.database_url).await.unwrap()).await, 8);
+    assert_ne!(env.cluster_of("a").await.running_pid().unwrap(), pid);
+    assert!(matches!(d.restart("zz").await, Err(Error::InstanceNotFound(_))));
+
+    // Killed after the server stopped, before it started again (start_instance's dataset
+    // lookup is the second listing): the instance is still ready, and the supervisor starts it.
+    env.faults.pause_list_call(2);
+    let task = tokio::spawn({
+        let d = Arc::clone(&d);
+        async move { d.restart("b").await }
+    });
+    env.faults.list_paused.notified().await;
+    task.abort();
+    let _ = task.await;
+    assert!(env.cluster_of("b").await.running_pid().unwrap().is_none());
+    assert_eq!(status(&env, "b"), InstanceStatus::Ready);
+    drop(d);
+    env.restart().await;
+    let d = Arc::clone(env.d());
+    let report = d.recover().await.unwrap();
+    assert_eq!((report.adopted, report.to_supervisor), (vec!["a".to_owned()], vec!["b".to_owned()]));
+    assert_eq!(d.check_health().await.unwrap().restarted, ["b"]);
+    assert_eq!(work_mem(&b.database_url).await, "8MB");
+    assert_eq!(count_items(&connect(&b.database_url).await.unwrap()).await, 7);
+
+    // A setting the server rejects: the restart fails and says why, and the instance is failed
+    // (not retried by the supervisor), with its data still there.
+    drop(d);
+    env.edit_config(&profile("8MB"), &profile("bogus"));
+    env.restart().await;
+    let d = Arc::clone(env.d());
+    d.recover().await.unwrap();
+    let err = d.restart("a").await.unwrap_err().to_string();
+    assert!(err.contains("work_mem"), "{err}");
+    let row = d.state.instance("a").unwrap().unwrap();
+    assert_eq!(row.status, InstanceStatus::Failed);
+    assert!(row.error.as_deref().unwrap().starts_with("restart failed:"), "{row:?}");
+    assert_eq!(d.check_health().await.unwrap(), HealthReport::default());
+
+    // Fixed: a restart recovers the failed instance in place.
+    drop(d);
+    env.edit_config(&profile("bogus"), &profile("16MB"));
+    env.restart().await;
+    let d = Arc::clone(env.d());
+    d.recover().await.unwrap();
+    let row = d.restart("a").await.unwrap();
+    assert_eq!((row.status, row.error), (InstanceStatus::Ready, None));
+    assert_eq!(work_mem(&a.database_url).await, "16MB");
+    assert_eq!(count_items(&connect(&a.database_url).await.unwrap()).await, 8);
+
+    // Only instances with a server of their own: not a lost one, nor a failed one whose
+    // dataset is gone.
+    d.state.set_instance_status("b", InstanceStatus::Lost, None).unwrap();
+    assert!(matches!(d.restart("b").await, Err(Error::InvalidState(_))));
+    d.state.set_instance_status("b", InstanceStatus::Failed, None).unwrap();
+    env.cluster_of("b").await.stop(pgzfsd::pg::cluster::StopMode::Fast, Duration::from_secs(30)).await.unwrap();
+    d.zfs.destroy_recursive(&d.instance_dataset("b")).await.unwrap();
+    let err = d.restart("b").await.unwrap_err().to_string();
+    assert!(err.contains("refresh it instead"), "{err}");
+    assert_eq!(status(&env, "b"), InstanceStatus::Failed);
+
+    for name in ["a", "b"] {
+        d.destroy(name).await.unwrap();
+    }
+    env.assert_no_servers();
+}

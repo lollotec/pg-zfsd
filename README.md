@@ -7,7 +7,7 @@ from ZFS copy-on-write clones of the latest imported template database.
 pg_dump file ──import──▶ templates/<id>@ready ──zfs clone──▶ instances/<name> ──▶ DATABASE_URL
 ```
 
-**Status:** the daemon covers import, provision, refresh (`latest` and `origin`), destroy, template GC, TTL
+**Status:** the daemon covers import, provision, refresh (`latest` and `origin`), restart, destroy, template GC, TTL
 expiry, crash recovery and postmaster supervision, served over an HTTP API (Unix socket, optional
 TCP on one or more addresses with bearer tokens) with the `pgzfs` CLI. Everything is tested end
 to end against real PostgreSQL, both with a directory-backed ZFS stand-in and, in CI, on real OpenZFS
@@ -74,6 +74,8 @@ export DATABASE_URL=$(pgzfs create --ttl 4h --print-url)
 pgzfs ls
 pgzfs refresh <name> --mode origin          # back to the data it was created with
 pgzfs refresh <name>                        # onto the newest template; same URL
+pgzfs restart <name>...                     # restart in place with the current settings; data kept
+pgzfs restart --all                         # every ready instance, one at a time
 pgzfs rm <name>
 ```
 
@@ -83,6 +85,12 @@ letters, digits, underscores or dashes (`^[a-z][a-z0-9_-]{0,39}$`).
 `pgzfs create --name <name>` is idempotent: if the instance exists it is returned as is, and
 concurrent creates of one name provision it once and all wait for it. `create` and `refresh` exit
 non-zero unless the instance is `ready`; `--print-url` then prints nothing.
+
+Instance settings (`[instance_profile]`, `instance_listen_addresses`, `hba_allowed_cidrs`) are
+applied when a server starts. Restarting the daemon re-reads the config but leaves running
+servers as they are, so a change reaches new instances at once and existing ones at their next
+start: run `pgzfs restart <name>` (or `--all`) to apply it now. Connected clients are
+disconnected. A restart also recovers a `failed` instance whose data is still there.
 
 Users in the socket's group (`listen.unix_group`) may use the API. Configuration is described in
 [docs/CONFIG.md](docs/CONFIG.md); see also `packaging/pgzfsd.service` and `packaging/pgzfsd.sysusers`.

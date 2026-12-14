@@ -124,6 +124,11 @@ impl Client {
         self.call(Method::POST, &format!("/v1/instances/{}/refresh", seg(name)), Some(&req)).await
     }
 
+    /// Stop the instance's server cleanly and start it again with the daemon's current settings.
+    pub async fn restart(&self, name: &str) -> Result<wire::Instance> {
+        self.call(Method::POST, &format!("/v1/instances/{}/restart", seg(name)), None::<&()>).await
+    }
+
     pub async fn extend(&self, name: &str, ttl_secs: u64) -> Result<wire::Instance> {
         let req = wire::ExtendRequest { ttl_secs };
         self.call(Method::POST, &format!("/v1/instances/{}/extend", seg(name)), Some(&req)).await
