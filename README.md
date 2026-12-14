@@ -81,7 +81,9 @@ Instance and template names start with a lowercase letter, followed by up to 39 
 letters, digits, underscores or dashes (`^[a-z][a-z0-9_-]{0,39}$`).
 
 `pgzfs create --name <name>` is idempotent: if the instance exists it is returned as is, and
-concurrent creates of one name provision it once and all wait for it. `create` and `refresh` exit
+concurrent creates of one name provision it once and all wait for it. A leftover dataset at that
+name with no instance behind it (tagged by pgzfsd) is destroyed and the create goes on; an
+untagged dataset is never touched, and the create fails with `dataset_exists`. `create` and `refresh` exit
 non-zero unless the instance is `ready`; `--print-url` then prints nothing.
 
 Users in the socket's group (`listen.unix_group`) may use the API. Configuration is described in

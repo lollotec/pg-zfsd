@@ -4,14 +4,16 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use common::env::*;
 use common::*;
 use pgzfs_types::{CreateInstanceRequest, InstanceStatus, JobStatus, TemplateStatus};
-use pgzfsd::zfs::Zfs;
+use pgzfsd::zfs::{props, Zfs};
 use pgzfsd::Error;
+use uuid::Uuid;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn import_provision_destroy_lifecycle() {
@@ -296,6 +298,64 @@ async fn failed_start_leaves_nothing_behind() {
     env.assert_no_servers();
     // The template is still intact for the next attempt.
     assert!(d.zfs.clones_of(&d.state.head("app").unwrap().unwrap().snapshot).await.unwrap().is_empty());
+}
+
+/// A dataset already at a new instance's name: a leftover tagged as an instance (here one with
+/// its server still running) is destroyed and the create goes on; anything else is never
+/// touched, and the create fails with `dataset_exists`.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_clears_leftover_datasets() {
+    let env = Env::new(18200, "", "").await;
+    let d = env.d();
+    env.make_dump("v2.dump", SHOP_V2).await;
+    env.import("app", "v2.dump").await.unwrap();
+
+    // A running instance whose row is gone.
+    let old = d.provision(&req(Some("a"))).await.unwrap();
+    let old_cluster = env.cluster_of("a").await;
+    let old_pid = old_cluster.running_pid().unwrap().expect("server running");
+    env.tamper("DELETE FROM instances WHERE name = 'a'");
+    let new = d.provision(&req(Some("a"))).await.unwrap();
+    assert!(new.created);
+    assert_ne!(new.instance.id, old.instance.id);
+    let ds = d.instance_dataset("a");
+    assert_eq!(d.zfs.prop(&ds, props::ID).await, Some(new.instance.id.to_string()));
+    let pid = env.cluster_of("a").await.running_pid().unwrap().expect("server running");
+    assert_ne!(pid, old_pid);
+    assert_eq!(count_items(&connect(&new.database_url).await.unwrap()).await, 7);
+
+    // A tagged but stopped leftover with no server in it.
+    let ghost = d.instance_dataset("ghost");
+    let tags = BTreeMap::from([
+        (props::KIND.to_owned(), "instance".to_owned()),
+        (props::ID.to_owned(), Uuid::new_v4().to_string()),
+    ]);
+    d.zfs.create(&ghost, &tags).await.unwrap();
+    let ghost_inst = d.provision(&req(Some("ghost"))).await.unwrap();
+    assert_eq!(ghost_inst.instance.status, InstanceStatus::Ready);
+
+    // Untagged, or tagged as something else: kept, and the create fails without leaving a row.
+    let template_tags = BTreeMap::from([
+        (props::KIND.to_owned(), "template".to_owned()),
+        (props::ID.to_owned(), Uuid::new_v4().to_string()),
+    ]);
+    for (name, tags) in [("manual", BTreeMap::new()), ("odd", template_tags)] {
+        let ds = d.instance_dataset(name);
+        d.zfs.create(&ds, &tags).await.unwrap();
+        let marker = d.zfs.mountpoint(&ds).await.unwrap().join("precious");
+        std::fs::write(&marker, "keep").unwrap();
+        let err = d.provision(&req(Some(name))).await.unwrap_err();
+        assert!(matches!(&err, Error::DatasetExists(got) if *got == ds), "{err}");
+        assert_eq!(pgzfsd::api::status_of(&err), (axum::http::StatusCode::CONFLICT, "dataset_exists"));
+        assert!(d.state.instance(name).unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep");
+        d.zfs.destroy_recursive(&ds).await.unwrap();
+    }
+
+    d.destroy("a").await.unwrap();
+    d.destroy("ghost").await.unwrap();
+    assert!(env.datasets("instances").await.is_empty());
+    env.assert_no_servers();
 }
 
 /// A directory-format dump (the format parallel pg_dump writes) whose extension lives in its own

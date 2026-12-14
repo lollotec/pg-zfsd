@@ -8,13 +8,17 @@
 //! details are returned (with `created: false`) and nothing else is done. The lock is held from
 //! that check to the end of the provision, so a concurrent provision of the same name waits for
 //! this one to finish and then returns its instance, whatever its own request's other fields say.
+//!
+//! A dataset already at the new instance's name is a leftover when it carries `pgzfsd` instance
+//! tags ([`Daemon::clear_leftover`]): it is destroyed and the provision goes on. An untagged one
+//! is never touched, and the provision fails with [`Error::DatasetExists`].
 
 use pgzfs_types::{CreateInstanceRequest, InstanceStatus};
 use uuid::Uuid;
 
 use crate::daemon::Daemon;
 use crate::state::{InstanceRecord, Limits, NewInstance};
-use crate::zfs::Zfs;
+use crate::zfs::{props, Zfs};
 use crate::{names, ports, Error, Result};
 
 /// Attempts at finding an unused generated name before giving up.
@@ -106,17 +110,22 @@ impl<Z: Zfs> Daemon<Z> {
         }))
     }
 
-    /// Clone and start a freshly inserted `provisioning` row. On failure the row is deleted if
-    /// everything was cleaned up; otherwise it is kept as `failed`, so `destroy` can retry the
-    /// cleanup (deleting it would strand a dataset no command could reach). The caller holds the
-    /// instance lock.
+    /// Clear any leftover at a freshly inserted `provisioning` row's dataset name, then clone and
+    /// start it. On failure the row is deleted if everything was cleaned up; otherwise it is kept
+    /// as `failed`, so `destroy` can retry the cleanup (deleting it would strand a dataset no
+    /// command could reach). The caller holds the instance lock.
     async fn finish_provision(&self, inst: InstanceRecord) -> Result<Provisioned> {
         let template = self
             .state
             .template(inst.template_id)?
             .ok_or_else(|| Error::State(format!("template {} vanished", inst.template_id)))?;
         tracing::info!(instance = %inst.name, template = %template.id, port = inst.port, "provisioning");
-        if let Err(failure) = self.clone_and_start(&inst, &template).await {
+        let started = match self.clear_leftover(&inst).await {
+            Ok(()) => self.clone_and_start(&inst, &template).await,
+            // Nothing of this attempt's exists yet, so there is nothing to clean up.
+            Err(error) => Err(error.into()),
+        };
+        if let Err(failure) = started {
             let recorded = match &failure.cleanup_error {
                 None => self.state.delete_instance(&inst.name).map(drop),
                 Some(ce) => self.state.set_instance_status(
@@ -134,5 +143,22 @@ impl<Z: Zfs> Daemon<Z> {
         let instance = self.state.instance(&inst.name)?.expect("row exists under our lock");
         let database_url = self.database_url(&instance);
         Ok(Provisioned { instance, database_url, created: true })
+    }
+
+    /// Make way for `inst`'s new clone. A dataset already at its name is a leftover (of a
+    /// provision whose cleanup was interrupted, say) when it is tagged as an instance: the caller
+    /// holds the name's lock and has just inserted the only row of that name, so no live instance
+    /// can own it, and it is destroyed like an orphan (DESIGN.md §5), its server and tools stopped
+    /// first. A dataset without those tags is not pgzfsd's and is never touched.
+    async fn clear_leftover(&self, inst: &InstanceRecord) -> Result<()> {
+        let dataset = self.instance_dataset(&inst.name);
+        let Some(info) = self.dataset_info(&dataset).await? else { return Ok(()) };
+        let tagged = info.user_props.get(props::KIND).map(String::as_str) == Some("instance")
+            && info.user_props.get(props::ID).is_some_and(|id| *id != inst.id.to_string());
+        if !tagged {
+            return Err(Error::DatasetExists(dataset));
+        }
+        tracing::warn!(instance = %inst.name, %dataset, "leftover dataset with no instance row; destroying it");
+        self.stop_and_destroy_info(&info).await
     }
 }

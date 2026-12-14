@@ -154,6 +154,9 @@ pub struct Faults {
     /// there until its task is aborted, like a daemon killed at that point.
     pub pause_after_clone: AtomicBool,
     pub clone_paused: tokio::sync::Notify,
+    /// Before a destroy, signal `destroy_paused` and never return, like `pause_after_clone`.
+    pub pause_before_destroy: AtomicBool,
+    pub destroy_paused: tokio::sync::Notify,
     /// Datasets `list` reports as not mounted, until a (non-failing) `mount`.
     pub unmounted: std::sync::Mutex<BTreeSet<String>>,
     /// Datasets created or cloned while set are added to `unmounted` (as `zfs create` and
@@ -228,6 +231,10 @@ impl Zfs for FlakyZfs {
     async fn destroy_recursive(&self, d: &str) -> pgzfsd::Result<()> {
         if self.faults.fail_destroy.load(Ordering::SeqCst) {
             return Err(pgzfsd::Error::Zfs(format!("cannot destroy '{d}': injected failure")));
+        }
+        if self.faults.pause_before_destroy.load(Ordering::SeqCst) {
+            self.faults.destroy_paused.notify_one();
+            std::future::pending::<()>().await;
         }
         self.inner.destroy_recursive(d).await
     }

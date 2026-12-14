@@ -140,6 +140,7 @@ pub fn status_of(e: &Error) -> (StatusCode, &'static str) {
         Error::NoTemplate(_) => (S::NOT_FOUND, "no_template"),
         Error::InstanceNotFound(_) => (S::NOT_FOUND, "instance_not_found"),
         Error::InstanceExists(_) => (S::CONFLICT, "instance_exists"),
+        Error::DatasetExists(_) => (S::CONFLICT, "dataset_exists"),
         Error::InvalidState(_) => (S::CONFLICT, "invalid_state"),
         Error::PgMajorMismatch { .. } => (S::CONFLICT, "pg_major_mismatch"),
         Error::PortsExhausted => (S::SERVICE_UNAVAILABLE, "ports_exhausted"),
