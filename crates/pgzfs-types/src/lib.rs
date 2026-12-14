@@ -114,7 +114,7 @@ pub struct Template {
 pub struct CreateInstanceRequest {
     /// Template name; the daemon's `default_template` if omitted.
     pub template: Option<String>,
-    /// Instance name; generated if omitted. Must match `^[a-z][a-z0-9-]{0,39}$`.
+    /// Instance name; generated if omitted. Must match `^[a-z][a-z0-9_-]{0,39}$`.
     pub name: Option<String>,
     /// TTL in seconds; the daemon's `default_ttl_secs` if omitted. `0` means no expiry.
     pub ttl_secs: Option<u64>,

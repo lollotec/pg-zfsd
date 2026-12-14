@@ -8,12 +8,12 @@ use crate::{Error, Result};
 
 pub const MAX_NAME_LEN: usize = 40;
 
-/// `^[a-z][a-z0-9-]{0,39}$`
+/// `^[a-z][a-z0-9_-]{0,39}$`
 pub fn validate_name(name: &str) -> Result<()> {
     let mut chars = name.chars();
     let ok = matches!(chars.next(), Some('a'..='z'))
         && name.len() <= MAX_NAME_LEN
-        && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-'));
+        && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '-'));
     if ok {
         Ok(())
     } else {
@@ -36,7 +36,7 @@ fn random_string(alphabet: &[u8], len: usize) -> String {
 /// [`MAX_NAME_LEN`]. Always valid if `template` is.
 pub fn generate_instance_name(template: &str) -> String {
     let prefix_len = MAX_NAME_LEN - NAME_SUFFIX_LEN - 1;
-    let prefix = template[..template.len().min(prefix_len)].trim_end_matches('-');
+    let prefix = template[..template.len().min(prefix_len)].trim_end_matches(['-', '_']);
     format!("{prefix}-{}", random_string(LOWER_ALNUM, NAME_SUFFIX_LEN))
 }
 
@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn accepts_valid_names() {
-        for n in ["a", "myapp", "ci-1234", &format!("a{}", "b".repeat(39))] {
+        for n in ["a", "myapp", "ci-1234", "my_app", "a_", "a-", "a__b--c", "a1_-2", &format!("a{}", "b".repeat(39))] {
             assert!(validate_name(n).is_ok(), "{n}");
         }
     }
@@ -99,14 +99,16 @@ mod tests {
     #[test]
     fn rejects_invalid_names() {
         let too_long = "a".repeat(41);
-        for n in ["", "1abc", "-a", "Abc", "a_b", "a.b", "a/b", "a b", &too_long] {
+        for n in ["", "1abc", "-a", "_a", "Abc", "aB", "a.b", "a/b", "a b", &too_long] {
             assert!(validate_name(n).is_err(), "{n}");
         }
     }
 
     #[test]
     fn generated_names_and_passwords() {
-        for template in ["app", "a", &"x".repeat(40), &format!("{}-y", "x".repeat(32))] {
+        for template in
+            ["app", "a", &"x".repeat(40), &format!("{}-y", "x".repeat(32)), &format!("{}_y", "x".repeat(32))]
+        {
             let n = generate_instance_name(template);
             validate_name(&n).unwrap_or_else(|_| panic!("{n} from {template}"));
         }
