@@ -739,7 +739,12 @@ async fn instances_run_in_scopes_with_limits() {
     let d = Arc::clone(env.d());
     assert!(d.systemd.is_some());
     let report = d.recover().await.unwrap();
-    assert_eq!((report.adopted, report.unconfined), (vec![legacy.instance.name.clone()], vec![legacy.instance.name]));
+    assert_eq!(
+        (report.adopted, report.unconfined),
+        (vec![legacy.instance.name.clone()], vec![legacy.instance.name.clone()])
+    );
+    // Outside a scope there is nothing to read usage from.
+    assert_eq!(d.instance_usage(&legacy.instance), None);
 
     // A new instance runs in its scope, in the instances slice, with its limits.
     let a = d.provision(&req(Some("scopetest-a"))).await.unwrap();
@@ -764,6 +769,10 @@ async fn instances_run_in_scopes_with_limits() {
     let client = connect(&a.database_url).await.unwrap();
     let backend: i32 = client.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
     assert_eq!(oom_score_adj(backend as u32), "0");
+    // Its usage is read from the scope.
+    let usage = d.instance_usage(&a.instance).expect("usage of an instance in its scope");
+    assert!(usage.memory_current > 0 && usage.tasks_current > 1, "{usage:?}");
+    assert_eq!((usage.oom_kills, usage.memory_max_events), (0, 0));
 
     // A backend that allocates past memory_max is OOM-killed. Postgres restarts its backends in
     // place: same postmaster, data intact, nothing for the supervisor to do.
@@ -781,6 +790,11 @@ async fn instances_run_in_scopes_with_limits() {
     assert_eq!(env.cluster_of("scopetest-a").await.running_pid().unwrap(), Some(pid));
     let events = cgroup_file(pid, "memory.events");
     assert!(events.lines().any(|l| l.starts_with("oom_kill ") && l != "oom_kill 0"), "{events}");
+    let usage = d.instance_usage(&a.instance).unwrap();
+    assert!(usage.oom_kills >= 1 && usage.memory_max_events >= 1, "{usage:?}");
+    // The supervisor reports the OOM kill once, and has nothing else to do.
+    let oom_killed = HealthReport { oom_killed: vec!["scopetest-a".into()], ..HealthReport::default() };
+    assert_eq!(d.check_health().await.unwrap(), oom_killed);
     assert_eq!(d.check_health().await.unwrap(), HealthReport::default());
     assert_eq!(status(&env, "scopetest-a"), InstanceStatus::Ready);
     drop(client);

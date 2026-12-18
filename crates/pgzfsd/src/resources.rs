@@ -11,8 +11,9 @@
 //! a host reboot, and need not: every start creates the scope again from the current config.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use pgzfs_types::ResourceUsage;
 use serde::Deserialize;
 
 use crate::pg::runas::OsUser;
@@ -507,6 +508,44 @@ pub fn memory_current(pid: u32) -> Option<u64> {
     std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.current")).ok()?.trim().parse().ok()
 }
 
+/// The cgroup directory of an instance's scope.
+pub fn instance_scope_cgroup(name: &str) -> PathBuf {
+    Path::new("/sys/fs/cgroup/pgzfsd.slice").join(INSTANCES_SLICE).join(instance_scope_unit(name))
+}
+
+/// The resource use of an instance whose server runs in its scope; `None` when there is no
+/// such scope (the server is down, or was started outside one).
+pub fn instance_usage(name: &str) -> Option<ResourceUsage> {
+    read_usage(&instance_scope_cgroup(name))
+}
+
+/// [`ResourceUsage`] from the cgroup v2 files in `dir`. `memory.current` and `pids.current`
+/// must be readable; counters in files that are missing count as zero.
+pub fn read_usage(dir: &Path) -> Option<ResourceUsage> {
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
+    let number = |file: &str| read(file)?.trim().parse::<u64>().ok();
+    let keyed = |file: &str| -> BTreeMap<String, u64> {
+        let text = read(file).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter_map(|(k, v)| Some((k.to_owned(), v.trim().parse().ok()?)))
+            .collect()
+    };
+    let (events, cpu) = (keyed("memory.events"), keyed("cpu.stat"));
+    let get = |map: &BTreeMap<String, u64>, k: &str| map.get(k).copied().unwrap_or(0);
+    Some(ResourceUsage {
+        memory_current: number("memory.current")?,
+        memory_peak: number("memory.peak"),
+        tasks_current: number("pids.current")?,
+        oom_kills: get(&events, "oom_kill"),
+        memory_max_events: get(&events, "max"),
+        memory_high_events: get(&events, "high"),
+        cpu_usage_usec: get(&cpu, "usage_usec"),
+        cpu_throttled_periods: get(&cpu, "nr_throttled"),
+        cpu_throttled_usec: get(&cpu, "throttled_usec"),
+    })
+}
+
 fn unit_in_cgroup_file(text: &str) -> Option<String> {
     let path = text.lines().find_map(|l| l.strip_prefix("0::"))?;
     // The innermost unit: a delegated service can have plain directories below its unit.
@@ -761,5 +800,44 @@ mod tests {
         assert_eq!(unit_in_cgroup_file("12:pids:/user.slice\n"), None);
         // The current process has some cgroup line, or none outside Linux cgroup v2; no panic.
         let _ = unit_of(std::process::id());
+    }
+
+    #[test]
+    fn usage_from_cgroup_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |f: &str, text: &str| std::fs::write(dir.path().join(f), text).unwrap();
+        // Without the two current values it isn't a cgroup (or no longer one).
+        assert_eq!(read_usage(dir.path()), None);
+        write("memory.current", "1048576\n");
+        write("pids.current", "9\n");
+        assert_eq!(
+            read_usage(dir.path()),
+            Some(ResourceUsage { memory_current: 1 << 20, tasks_current: 9, ..Default::default() })
+        );
+        write("memory.peak", "2097152\n");
+        write("memory.events", "low 0\nhigh 4\nmax 7\noom 2\noom_kill 2\noom_group_kill 0\n");
+        write(
+            "cpu.stat",
+            "usage_usec 51000\nuser_usec 40000\nsystem_usec 11000\nnr_periods 30\nnr_throttled 5\n\
+             throttled_usec 12000\nnr_bursts 0\nburst_usec 0\n",
+        );
+        assert_eq!(
+            read_usage(dir.path()),
+            Some(ResourceUsage {
+                memory_current: 1 << 20,
+                memory_peak: Some(2 << 20),
+                tasks_current: 9,
+                oom_kills: 2,
+                memory_max_events: 7,
+                memory_high_events: 4,
+                cpu_usage_usec: 51000,
+                cpu_throttled_periods: 5,
+                cpu_throttled_usec: 12000,
+            })
+        );
+        assert_eq!(
+            instance_scope_cgroup("a-b_c"),
+            Path::new("/sys/fs/cgroup/pgzfsd.slice/pgzfsd-instances.slice/pgzfsd-instance-a-b_c.scope")
+        );
     }
 }
