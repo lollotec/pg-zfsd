@@ -109,6 +109,51 @@ pub struct Template {
     pub error: Option<String>,
 }
 
+/// cgroup limits for an instance's systemd scope (or `pgzfsd-instances.slice`), each optional.
+/// Values use systemd's syntax: sizes are bytes with an optional `K`, `M`, `G` or `T` suffix
+/// (base 1024) or `infinity`; `cpu_quota` is a percentage of one CPU such as `200%`. Also the
+/// shape of the daemon's `[resources.*]` config tables.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceLimits {
+    /// `MemoryMax`: hard cap; above it the kernel OOM-kills a process (a backend) in the scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_max: Option<String>,
+    /// `MemoryHigh`: reclaim and throttle above this; nothing is killed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_high: Option<String>,
+    /// `MemorySwapMax`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_swap_max: Option<String>,
+    /// `CPUQuota`, e.g. `200%` for at most two CPUs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_quota: Option<String>,
+    /// `CPUWeight`, 1–10000: share of CPU under contention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_weight: Option<u64>,
+    /// `TasksMax`: processes, i.e. backends plus Postgres's own workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks_max: Option<u64>,
+}
+
+impl ResourceLimits {
+    pub fn is_empty(&self) -> bool {
+        self == &ResourceLimits::default()
+    }
+
+    /// These limits, with each one `over` sets replacing this one's.
+    pub fn overlay(&self, over: &ResourceLimits) -> ResourceLimits {
+        ResourceLimits {
+            memory_max: over.memory_max.clone().or_else(|| self.memory_max.clone()),
+            memory_high: over.memory_high.clone().or_else(|| self.memory_high.clone()),
+            memory_swap_max: over.memory_swap_max.clone().or_else(|| self.memory_swap_max.clone()),
+            cpu_quota: over.cpu_quota.clone().or_else(|| self.cpu_quota.clone()),
+            cpu_weight: over.cpu_weight.or(self.cpu_weight),
+            tasks_max: over.tasks_max.or(self.tasks_max),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateInstanceRequest {
@@ -118,6 +163,24 @@ pub struct CreateInstanceRequest {
     pub name: Option<String>,
     /// TTL in seconds; the daemon's `default_ttl_secs` if omitted. `0` means no expiry.
     pub ttl_secs: Option<u64>,
+    /// This instance's own resource limits, over the daemon's defaults for its template. Needs
+    /// `[resources] enforcement = "systemd"`, and each value at most the daemon's
+    /// `[resources.instance_max]`.
+    #[serde(default, skip_serializing_if = "ResourceLimits::is_empty")]
+    pub resources: ResourceLimits,
+}
+
+/// `PUT /v1/instances/{name}/resources`: replace the instance's own limits.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetResourcesRequest {
+    /// The instance's own limits, replacing all of its previous ones; `{}` leaves only the
+    /// daemon's defaults for its template.
+    pub resources: ResourceLimits,
+    /// Lower `memory_max` even below what the instance uses now (the kernel then reclaims, and
+    /// OOM-kills a backend if it can't).
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +212,13 @@ pub struct Instance {
     pub restart_attempts: u32,
     /// Why the instance is `failed` or `lost`.
     pub error: Option<String>,
+    /// The instance's own resource limits (set at create or with `PUT .../resources`).
+    #[serde(default)]
+    pub resources: ResourceLimits,
+    /// The limits its server runs with: the daemon's defaults for its template, overlaid with
+    /// its own. Empty without `[resources] enforcement = "systemd"`.
+    #[serde(default)]
+    pub effective_resources: ResourceLimits,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,5 +252,24 @@ mod tests {
         assert!(matches!(ok.source, ImportSource::Path { path } if path == "a.dump"));
         assert!(serde_json::from_str::<ImportRequest>(r#"{"source":{"kind":"path","path":"a","x":1}}"#).is_err());
         assert!(serde_json::from_str::<ImportRequest>(r#"{"source":{"kind":"path","path":"a"},"x":1}"#).is_err());
+        let ok: CreateInstanceRequest = serde_json::from_str(r#"{"resources":{"memory_max":"1G"}}"#).unwrap();
+        assert_eq!(ok.resources.memory_max.as_deref(), Some("1G"));
+        assert!(serde_json::from_str::<CreateInstanceRequest>(r#"{"resources":{"memory":"1G"}}"#).is_err());
+        let ok: SetResourcesRequest = serde_json::from_str(r#"{"resources":{}}"#).unwrap();
+        assert!(ok.resources.is_empty() && !ok.force);
+        assert!(serde_json::from_str::<SetResourcesRequest>(r#"{"resources":{},"x":1}"#).is_err());
+    }
+
+    #[test]
+    fn limits_overlay_and_serialize_only_what_is_set() {
+        let base = ResourceLimits { memory_max: Some("1G".into()), tasks_max: Some(100), ..Default::default() };
+        let over = ResourceLimits { memory_max: Some("2G".into()), cpu_weight: Some(50), ..Default::default() };
+        let both = base.overlay(&over);
+        assert_eq!(both.memory_max.as_deref(), Some("2G"));
+        assert_eq!((both.tasks_max, both.cpu_weight), (Some(100), Some(50)));
+        assert_eq!(base.overlay(&ResourceLimits::default()), base);
+        assert_eq!(serde_json::to_string(&base).unwrap(), r#"{"memory_max":"1G","tasks_max":100}"#);
+        let req = CreateInstanceRequest { name: Some("a".into()), ..Default::default() };
+        assert!(!serde_json::to_string(&req).unwrap().contains("resources"));
     }
 }

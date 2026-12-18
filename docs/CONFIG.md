@@ -172,6 +172,8 @@ keeping their data. New instances get it straight away.
 | `[resources.instance]` `cpu_quota` | unset | `CPUQuota`, a percentage of one CPU: `"200%"` is at most two CPUs. Above it the server is throttled |
 | `[resources.instance]` `cpu_weight` | unset | `CPUWeight`, 1–10000: the share of CPU under contention (systemd's default is 100) |
 | `[resources.instance]` `tasks_max` | unset | `TasksMax`: processes. At the limit Postgres refuses new connections; existing ones carry on |
+| `[resources.templates.<name>]` | none | The same keys: defaults for the instances of template `<name>`, over `[resources.instance]` |
+| `[resources.instance_max]` | none | The same keys: ceilings for an instance's own limits (given at create or with `pgzfs limits`). A limit without a ceiling takes any value |
 | `[resources.all_instances]` | unset | The same keys, for `pgzfsd-instances.slice`: all instances together |
 
 Sizes are bytes with an optional `K`, `M`, `G` or `T` suffix (base 1024), or `"infinity"`. Every
@@ -187,6 +189,14 @@ memory_high = "768M"
 cpu_quota = "200%"
 tasks_max = 256
 
+[resources.templates.billing]
+memory_max = "4G"
+
+[resources.instance_max]
+memory_max = "8G"
+cpu_quota = "400%"
+tasks_max = 1024
+
 [resources.all_instances]
 memory_max = "48G"
 cpu_quota = "1200%"
@@ -197,7 +207,15 @@ cpu_quota = "1200%"
 checked by `--check-config` and at startup; if any is missing the daemon refuses to start rather
 than run instances without limits. Containers and hosts without systemd use `none`.
 
-Instance limits are applied each time an instance's server starts, like `[instance_profile]`:
+An instance runs with `[resources.instance]`, overlaid with `[resources.templates.<its template>]`,
+overlaid with its own limits. Its own are set at create (`pgzfs create --memory-max 2G`, or
+`resources` in the API request) or changed later with `pgzfs limits <name> --memory-max 3G`
+(`--unset memory_max` drops one, `--reset` all); each must be at most `[resources.instance_max]`.
+They are stored with the instance and kept through restarts, refreshes and reboots. A change is
+applied to the running server at once, with `systemctl set-property --runtime`, without a restart;
+lowering `memory_max` below what the instance uses now needs `--force`.
+
+The config's limits are applied each time an instance's server starts, like `[instance_profile]`:
 restarting the daemon leaves running servers, and their scopes, as they are. After a change,
 `pgzfs restart <name>` (or `--all`) applies it. A server that was started while enforcement was
 `none` keeps running outside any scope after the switch; startup reconciliation reports it as
@@ -254,9 +272,14 @@ When the file is loaded, the daemon (and `--check-config`) refuses it if:
 - a `[resources]` limit is not valid (a size, a percentage such as `"200%"`, a weight from 1 to
   10000, at least 1 task), or `memory_high` exceeds `memory_max`;
 - a `[resources]` limit is set while `enforcement` is `none`;
-- `[resources.instance]` `tasks_max` does not exceed the processes `[instance_profile]` allows:
+- a `[resources.templates.<name>]` table names an invalid template name;
+- `[resources.instance]` `tasks_max` (or a template's, over it) does not exceed the processes `[instance_profile]` allows:
   `max_connections + autovacuum_worker_slots + max_worker_processes + max_wal_senders + io_workers + 10`,
   with PostgreSQL's defaults for settings the profile leaves out;
-- `[resources.instance]` `memory_max` is less than `shared_buffers` plus 64M.
+- `[resources.instance]` `memory_max` (or a template's, over it) is less than `shared_buffers` plus 64M.
+
+An instance's own limits get the same checks, together with its template's defaults, at create
+and at `pgzfs limits`, and must be at most `[resources.instance_max]`; a request that fails them
+is refused with `invalid_resources` and changes nothing.
 
 With `enforcement = "systemd"`, `--check-config` and startup also check the host (see Resource limits).

@@ -156,9 +156,9 @@ impl<Z: Zfs> Daemon<Z> {
                 if let Some(pid) = alive {
                     tracing::info!(instance = %name, "adopting running server");
                     report.adopted.push(name.clone());
-                    if let Some(scope) = self.instance_scope(name) {
+                    if self.systemd.is_some() {
                         let unit = resources::unit_of(pid);
-                        if unit.as_deref() != Some(scope.unit.as_str()) {
+                        if unit != Some(resources::instance_scope_unit(name)) {
                             tracing::warn!(
                                 instance = %name,
                                 unit = unit.as_deref().unwrap_or("unknown"),

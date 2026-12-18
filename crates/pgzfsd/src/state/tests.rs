@@ -30,6 +30,7 @@ fn new_instance(name: &str, template: &str) -> NewInstance {
         password: "pw".into(),
         expires_at: None,
         created_at: 100,
+        resources: Default::default(),
     }
 }
 
@@ -332,4 +333,38 @@ fn expiry_and_restart_attempts() {
     assert_eq!(s.instance("a").unwrap().unwrap().restart_attempts, 0);
     assert!(matches!(s.bump_restart_attempts("zz"), Err(Error::InstanceNotFound(_))));
     assert!(matches!(s.set_expiry("zz", None), Err(Error::InstanceNotFound(_))));
+}
+
+#[test]
+fn instance_resources_are_kept() {
+    let s = State::open_in_memory().unwrap();
+    import(&s, "app", 1);
+    let own = pgzfs_types::ResourceLimits { memory_max: Some("2G".into()), tasks_max: Some(300), ..Default::default() };
+    let a = s.create_instance(&NewInstance { resources: own.clone(), ..new_instance("a", "app") }, &limits()).unwrap();
+    assert_eq!(a.resources, own);
+    let b = s.create_instance(&new_instance("b", "app"), &limits()).unwrap();
+    assert!(b.resources.is_empty());
+    let changed = pgzfs_types::ResourceLimits { cpu_quota: Some("50%".into()), ..Default::default() };
+    s.set_instance_resources("b", &changed).unwrap();
+    assert_eq!(s.instance("b").unwrap().unwrap().resources, changed);
+    assert!(s.set_instance_resources("zz", &changed).is_err());
+}
+
+/// A database from before the resources column: existing instances get none of their own.
+#[test]
+fn migrates_instances_without_resources() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(MIGRATIONS[0]).unwrap();
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    conn.execute_batch(
+        "INSERT INTO templates (id, name, status, pg_major, dataset, snapshot, created_at) \
+           VALUES ('00000000-0000-0000-0000-000000000001', 'app', 'ready', 18, 'd', 'd@ready', 1); \
+         INSERT INTO instances (id, name, template_name, template_id, origin_template_id, status, port, password, \
+                                created_at) \
+           VALUES ('00000000-0000-0000-0000-000000000002', 'old', 'app', '00000000-0000-0000-0000-000000000001', \
+                   '00000000-0000-0000-0000-000000000001', 'ready', 6000, 'pw', 1);",
+    )
+    .unwrap();
+    let s = State::init(conn).unwrap();
+    assert!(s.instance("old").unwrap().unwrap().resources.is_empty());
 }

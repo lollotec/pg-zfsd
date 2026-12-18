@@ -190,6 +190,8 @@ fn instance_to_wire<Z: Zfs>(d: &Daemon<Z>, i: &InstanceRecord) -> wire::Instance
         created_at: i.created_at,
         restart_attempts: i.restart_attempts,
         error: i.error.clone(),
+        resources: i.resources.clone(),
+        effective_resources: d.effective_resources(i),
     }
 }
 
@@ -246,6 +248,16 @@ pub async fn extend_instance<Z: Zfs + 'static>(
 ) -> Res<Json<wire::Instance>> {
     let (name, ttl) = (path(name)?, body(req)?.ttl_secs);
     let inst = app.run(|d| async move { d.extend(&name, ttl).await }).await?;
+    Ok(Json(instance_to_wire(&app.daemon, &inst)))
+}
+
+pub async fn set_instance_resources<Z: Zfs + 'static>(
+    State(app): S<Z>,
+    name: Result<Path<String>, PathRejection>,
+    req: Result<Json<wire::SetResourcesRequest>, JsonRejection>,
+) -> Res<Json<wire::Instance>> {
+    let (name, req) = (path(name)?, body(req)?);
+    let inst = app.run(|d| async move { d.set_resources(&name, &req.resources, req.force).await }).await?;
     Ok(Json(instance_to_wire(&app.daemon, &inst)))
 }
 

@@ -816,3 +816,92 @@ async fn instances_run_in_scopes_with_limits() {
     let pid = env.cluster_of("scopetest-a").await.running_pid().unwrap().unwrap();
     assert_eq!(pgzfsd::resources::unit_of(pid).as_deref(), Some("pgzfsd-instance-scopetest-a.scope"));
 }
+
+/// Per-template defaults and per-instance limits (needs systemd, like the test above): set at
+/// create within the ceilings, changed live without a restart, kept on the row through
+/// supervisor restarts and refreshes, while config changes reach a server at its next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_per_template_and_instance_change_live() {
+    let profile = "[instance_profile]\nshared_buffers = \"16MB\"\nmax_connections = \"20\"\nfsync = \"off\"\n";
+    let resources = |quota: &str| {
+        format!(
+            "[resources]\nenforcement = \"systemd\"\n\
+             [resources.instance]\nmemory_max = \"192M\"\ntasks_max = 200\n\
+             [resources.templates.app]\ncpu_quota = \"{quota}\"\n\
+             [resources.instance_max]\nmemory_max = \"1G\"\ntasks_max = 400\n"
+        )
+    };
+    let mut env = Env::new(18500, "restart_backoff_base_ms = 100", &format!("{profile}{}", resources("150%"))).await;
+    env.make_dump("seven.dump", SHOP_V2).await;
+    env.import("app", "seven.dump").await.unwrap();
+    let d = Arc::clone(env.d());
+    let name = "limtest-a";
+    let own = |toml_text: &str| -> pgzfs_types::ResourceLimits { toml::from_str(toml_text).unwrap() };
+    // Above a ceiling: refused, and nothing is created.
+    let req = |r: pgzfs_types::ResourceLimits| CreateInstanceRequest {
+        name: Some(name.into()),
+        resources: r,
+        ..Default::default()
+    };
+    let err = d.provision(&req(own("memory_max = \"2G\""))).await.unwrap_err();
+    assert!(matches!(&err, Error::InvalidResources(m) if m.contains("ceiling of 1G")), "{err}");
+    assert!(d.state.instance(name).unwrap().is_none());
+
+    // Created with its own limits, over the template's and the instance defaults.
+    let a = d.provision(&req(own("memory_max = \"256M\"\ncpu_weight = 50"))).await.unwrap();
+    assert_eq!(a.instance.resources, own("memory_max = \"256M\"\ncpu_weight = 50"));
+    assert_eq!(
+        d.effective_resources(&a.instance),
+        own("memory_max = \"256M\"\ncpu_weight = 50\ncpu_quota = \"150%\"\ntasks_max = 200")
+    );
+    let first = env.cluster_of(name).await.running_pid().unwrap().unwrap();
+    assert_eq!(cgroup_file(first, "memory.max"), (256u64 << 20).to_string());
+    assert_eq!(cgroup_file(first, "cpu.max"), "150000 100000");
+    assert_eq!(cgroup_file(first, "cpu.weight"), "50");
+    assert_eq!(cgroup_file(first, "pids.max"), "200");
+
+    // Changed live: same server, new limits; dropped ones fall back to the defaults.
+    let row = d.set_resources(name, &own("memory_max = \"320M\"\ntasks_max = 300"), false).await.unwrap();
+    assert_eq!(row.resources, own("memory_max = \"320M\"\ntasks_max = 300"));
+    assert_eq!(env.cluster_of(name).await.running_pid().unwrap(), Some(first));
+    assert_eq!(cgroup_file(first, "memory.max"), (320u64 << 20).to_string());
+    assert_eq!(cgroup_file(first, "pids.max"), "300");
+    assert_eq!(cgroup_file(first, "cpu.weight"), "100");
+    assert_eq!(cgroup_file(first, "cpu.max"), "150000 100000");
+    d.set_resources(name, &Default::default(), false).await.unwrap();
+    assert_eq!(cgroup_file(first, "memory.max"), (192u64 << 20).to_string());
+    assert_eq!(cgroup_file(first, "pids.max"), "200");
+    for (bad, why) in [("tasks_max = 401", "ceiling"), ("tasks_max = 20", "too low")] {
+        let err = d.set_resources(name, &own(bad), false).await.unwrap_err();
+        assert!(matches!(&err, Error::InvalidResources(m) if m.contains(why)), "{bad}: {err}");
+    }
+    assert!(matches!(d.set_resources("zz", &Default::default(), false).await, Err(Error::InstanceNotFound(_))));
+    assert_eq!(cgroup_file(first, "memory.max"), (192u64 << 20).to_string(), "a refused change changes nothing");
+
+    // Kept on the row: a supervisor restart and a refresh start the server with them.
+    d.set_resources(name, &own("memory_max = \"288M\""), false).await.unwrap();
+    kill_postmaster(&env, name).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while d.check_health().await.unwrap().restarted.is_empty() {
+        assert!(Instant::now() < deadline, "the supervisor never restarted the instance");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let second = env.cluster_of(name).await.running_pid().unwrap().unwrap();
+    assert_eq!(cgroup_file(second, "memory.max"), (288u64 << 20).to_string());
+    d.refresh(name, RefreshMode::Origin).await.unwrap();
+    let third = env.cluster_of(name).await.running_pid().unwrap().unwrap();
+    assert_eq!(cgroup_file(third, "memory.max"), (288u64 << 20).to_string());
+
+    // A changed template default reaches the server at its next start, not at a daemon restart.
+    drop(d);
+    env.edit_config(&resources("150%"), &resources("120%"));
+    env.restart().await;
+    let d = Arc::clone(env.d());
+    d.recover().await.unwrap();
+    assert_eq!(cgroup_file(third, "cpu.max"), "150000 100000");
+    d.restart(name).await.unwrap();
+    let fourth = env.cluster_of(name).await.running_pid().unwrap().unwrap();
+    assert_eq!(cgroup_file(fourth, "cpu.max"), "120000 100000");
+    assert_eq!(cgroup_file(fourth, "memory.max"), (288u64 << 20).to_string());
+    d.destroy(name).await.unwrap();
+}
