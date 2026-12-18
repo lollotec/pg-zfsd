@@ -219,6 +219,35 @@ pub struct Instance {
     /// its own. Empty without `[resources] enforcement = "systemd"`.
     #[serde(default)]
     pub effective_resources: ResourceLimits,
+    /// What its server is using, read from its scope's cgroup. Only while its server runs in
+    /// a scope (`[resources] enforcement = "systemd"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ResourceUsage>,
+}
+
+/// An instance's resource use, from its scope's cgroup. The counters count from when the
+/// server last started: each start gets a new scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceUsage {
+    /// Bytes of memory in use, page cache included (`memory.current`).
+    pub memory_current: u64,
+    /// The most memory used at once, in bytes (`memory.peak`; absent before Linux 5.19).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_peak: Option<u64>,
+    /// Processes: the postmaster and its backends and workers (`pids.current`).
+    pub tasks_current: u64,
+    /// Processes killed by the OOM killer for reaching `memory_max`.
+    pub oom_kills: u64,
+    /// Times memory use reached `memory_max`.
+    pub memory_max_events: u64,
+    /// Times memory use went over `memory_high` and was throttled.
+    pub memory_high_events: u64,
+    /// CPU time used, in microseconds.
+    pub cpu_usage_usec: u64,
+    /// Scheduler periods in which `cpu_quota` held the server back.
+    pub cpu_throttled_periods: u64,
+    /// Time `cpu_quota` held the server back, in microseconds.
+    pub cpu_throttled_usec: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

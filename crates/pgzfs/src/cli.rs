@@ -9,7 +9,7 @@ use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
 use pgzfs_types::{
     CreateInstanceRequest, ImportJob, ImportJobSummary, Instance, InstanceStatus, JobStatus, RefreshMode,
-    ResourceLimits, SetResourcesRequest, Template,
+    ResourceLimits, ResourceUsage, SetResourcesRequest, Template,
 };
 use uuid::Uuid;
 
@@ -434,6 +434,11 @@ fn write_instance(out: &mut dyn Write, i: &Instance) -> anyhow::Result<()> {
     for (k, v) in rows {
         writeln!(out, "{k:<9} {v}")?;
     }
+    if let Some(u) = &i.usage {
+        for (k, v) in usage_rows(u) {
+            writeln!(out, "{k:<9} {v}")?;
+        }
+    }
     if let Some(e) = &i.error {
         writeln!(out, "{:<9} {e}", "error")?;
     }
@@ -512,6 +517,39 @@ fn table<const N: usize>(out: &mut dyn Write, header: [&str; N], rows: &[[String
 /// An enum's wire name (`ready`, `failed`, ...).
 fn snake<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+/// `pgzfs ls <name>` rows for an instance's resource use. Counters show only when non-zero.
+fn usage_rows(u: &ResourceUsage) -> [(&'static str, String); 4] {
+    let mut memory = bytes(u.memory_current);
+    let mut notes: Vec<String> = u.memory_peak.map(|p| format!("peak {}", bytes(p))).into_iter().collect();
+    if u.memory_max_events > 0 {
+        notes.push(format!("at memory_max {}x", u.memory_max_events));
+    }
+    if u.memory_high_events > 0 {
+        notes.push(format!("over memory_high {}x", u.memory_high_events));
+    }
+    if !notes.is_empty() {
+        memory = format!("{memory} ({})", notes.join(", "));
+    }
+    let secs = |usec: u64| format!("{:.1}s", usec as f64 / 1e6);
+    let mut cpu = secs(u.cpu_usage_usec);
+    if u.cpu_throttled_periods > 0 {
+        cpu = format!("{cpu} (throttled {} in {} periods)", secs(u.cpu_throttled_usec), u.cpu_throttled_periods);
+    }
+    [("memory", memory), ("tasks", u.tasks_current.to_string()), ("cpu", cpu), ("oom kills", u.oom_kills.to_string())]
+}
+
+/// `512B`, `1.5K`, `312.0M`, `2.0G`, base 1024 like the limits.
+fn bytes(n: u64) -> String {
+    let mut value = n as f64;
+    for unit in ["B", "K", "M", "G", "T"] {
+        if value < 1024.0 || unit == "T" {
+            return if unit == "B" { format!("{n}B") } else { format!("{value:.1}{unit}") };
+        }
+        value /= 1024.0;
+    }
+    unreachable!()
 }
 
 fn now() -> i64 {
@@ -607,6 +645,7 @@ mod tests {
             error: None,
             resources: Default::default(),
             effective_resources: Default::default(),
+            usage: None,
         };
         let run = |inst: &Instance, json: bool, print_url: bool| {
             let mut out = Vec::new();
@@ -630,6 +669,32 @@ mod tests {
         inst.status = InstanceStatus::Stopped;
         inst.error = None;
         assert_eq!(run(&inst, false, true).1, Err(r#"instance "pr-1" is stopped, not ready"#.into()));
+    }
+
+    #[test]
+    fn usage_shows_nonzero_counters() {
+        assert_eq!(
+            (bytes(512), bytes(1536), bytes(312 << 20), bytes(3 << 40)),
+            ("512B".into(), "1.5K".into(), "312.0M".into(), "3.0T".into())
+        );
+        let mut u = ResourceUsage {
+            memory_current: 100 << 20,
+            tasks_current: 9,
+            cpu_usage_usec: 51_000_000,
+            ..Default::default()
+        };
+        let text = |u: &ResourceUsage| usage_rows(u).map(|(k, v)| format!("{k:<9} {v}")).join("\n");
+        assert_eq!(text(&u), "memory    100.0M\ntasks     9\ncpu       51.0s\noom kills 0");
+        u.memory_peak = Some(190 << 20);
+        u.memory_max_events = 7;
+        u.oom_kills = 2;
+        u.cpu_throttled_periods = 5;
+        u.cpu_throttled_usec = 1_200_000;
+        assert_eq!(
+            text(&u),
+            "memory    100.0M (peak 190.0M, at memory_max 7x)\ntasks     9\n\
+             cpu       51.0s (throttled 1.2s in 5 periods)\noom kills 2"
+        );
     }
 
     #[test]

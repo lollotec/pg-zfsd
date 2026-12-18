@@ -28,6 +28,7 @@ impl<Z: Zfs> Daemon<Z> {
         self.stop_and_destroy_own(inst, mode).await?;
         self.state.delete_instance(&inst.name)?;
         self.health.lock().unwrap_or_else(|e| e.into_inner()).remove(&inst.name);
+        self.seen_oom_kills(&inst.name, None);
         tracing::info!(instance = %inst.name, "destroyed");
         Ok(())
     }

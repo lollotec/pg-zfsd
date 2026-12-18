@@ -166,6 +166,10 @@ async fn lifecycle_through_the_cli() {
     assert!(cli_err(sock, &["create", "--name", "lim", "--tasks-max", "500"]).await.contains("invalid_resources"));
     assert!(cli_err(sock, &["ls", "lim"]).await.contains("instance_not_found"), "a rejected create made nothing");
     assert!(cli_err(sock, &["limits", "zz"]).await.contains("instance_not_found"));
+    // Nor any usage to show: there is no scope to read it from.
+    let shown: Instance = serde_json::from_str(&cli(sock, &["--json", "ls", "a"]).await.unwrap()).unwrap();
+    assert_eq!(shown.usage, None);
+    assert!(!cli(sock, &["ls", "a"]).await.unwrap().contains("oom kills"));
     // Restart in place, by name or all ready ones; a failure is reported after the rest.
     assert_eq!(cli(sock, &["restart", "a"]).await.unwrap(), "restarted a\n");
     assert_eq!(cli(sock, &["restart", "--all"]).await.unwrap(), "restarted a\n");

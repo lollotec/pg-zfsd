@@ -109,7 +109,11 @@ have its own, up to `[resources.instance_max]`:
 pgzfs create --name big --memory-max 4G --cpu-quota 400%
 pgzfs limits big --memory-max 6G            # applied to the running server, no restart
 pgzfs limits big                            # its own and effective limits
+pgzfs ls big                                # also its memory, processes, CPU and OOM kills
 ```
+
+The daemon logs a warning when a backend is OOM-killed, since Postgres recovers without a trace
+in the instance's status.
 
 See [docs/CONFIG.md](docs/CONFIG.md#resource-limits).
 

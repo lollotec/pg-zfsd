@@ -57,6 +57,8 @@ pub struct HealthReport {
     pub stable: Vec<String>,
     /// Another operation held the instance lock.
     pub busy: Vec<String>,
+    /// Up, with backends OOM-killed in its scope since the last pass.
+    pub oom_killed: Vec<String>,
 }
 
 impl<Z: Zfs> Daemon<Z> {
@@ -129,6 +131,7 @@ impl<Z: Zfs> Daemon<Z> {
         let mut health = self.get_health(name);
 
         if alive {
+            self.check_oom_kills(inst, report);
             health.dead_since = None;
             if inst.restart_attempts == 0 {
                 self.set_health(name, None);
@@ -191,6 +194,39 @@ impl<Z: Zfs> Daemon<Z> {
         }
         self.set_health(&inst.name, None);
         Ok(())
+    }
+
+    /// Warn about backends OOM-killed in `name`'s scope since the last look. Postgres restarts
+    /// its backends itself, so this is only reported. The first look at a server this daemon
+    /// didn't start (one adopted) only takes the count.
+    fn check_oom_kills(&self, inst: &InstanceRecord, report: &mut HealthReport) {
+        let name = &inst.name;
+        let Some(usage) = self.systemd.as_ref().and_then(|_| crate::resources::instance_usage(name)) else {
+            return;
+        };
+        let kills = usage.oom_kills;
+        match self.seen_oom_kills(name, Some(kills)) {
+            Some(seen) if kills > seen => {
+                tracing::warn!(
+                    instance = %name,
+                    oom_kills = kills - seen,
+                    memory_max = ?self.effective_resources(inst).memory_max,
+                    "backends OOM-killed at the instance's memory_max; Postgres restarted them"
+                );
+                report.oom_killed.push(name.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    /// Set (or with `None`, forget) the OOM kill count last seen for `name`; returns the one
+    /// before.
+    pub(crate) fn seen_oom_kills(&self, name: &str, kills: Option<u64>) -> Option<u64> {
+        let mut map = self.oom_kills.lock().unwrap_or_else(|e| e.into_inner());
+        match kills {
+            Some(k) => map.insert(name.to_owned(), k),
+            None => map.remove(name),
+        }
     }
 
     /// Have the next pass start `name` (dead at daemon startup) without a backoff first.

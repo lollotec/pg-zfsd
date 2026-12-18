@@ -192,6 +192,7 @@ fn instance_to_wire<Z: Zfs>(d: &Daemon<Z>, i: &InstanceRecord) -> wire::Instance
         error: i.error.clone(),
         resources: i.resources.clone(),
         effective_resources: d.effective_resources(i),
+        usage: d.instance_usage(i),
     }
 }
 

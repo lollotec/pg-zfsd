@@ -36,6 +36,8 @@ pub struct Daemon<Z> {
     pub(crate) gc_lock: tokio::sync::Mutex<()>,
     /// The supervisor's in-memory restart bookkeeping, by instance name.
     pub(crate) health: std::sync::Mutex<std::collections::HashMap<String, crate::supervisor::Health>>,
+    /// The supervisor's last seen OOM kill count of each instance's scope, by instance name.
+    pub(crate) oom_kills: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     /// The systemd running instance scopes, with `[resources] enforcement = "systemd"`.
     pub systemd: Option<SystemdHost>,
     clock: fn() -> i64,
@@ -141,6 +143,7 @@ impl<Z: Zfs> Daemon<Z> {
             provision_slots: Semaphore::new(cfg.max_concurrent_provisions),
             gc_lock: tokio::sync::Mutex::new(()),
             health: Default::default(),
+            oom_kills: Default::default(),
             systemd,
             clock: system_clock,
             _lock: lock,
@@ -209,6 +212,12 @@ impl<Z: Zfs> Daemon<Z> {
     /// own. Empty without enforcement.
     pub fn effective_resources(&self, inst: &InstanceRecord) -> Limits {
         self.cfg.resources.effective(&inst.template_name, &inst.resources)
+    }
+
+    /// What `inst`'s server is using, if it runs in its scope.
+    pub fn instance_usage(&self, inst: &InstanceRecord) -> Option<pgzfs_types::ResourceUsage> {
+        self.systemd.as_ref()?;
+        crate::resources::instance_usage(&inst.name)
     }
 
     /// The scope `inst`'s server starts in, with its effective limits, if instances run in

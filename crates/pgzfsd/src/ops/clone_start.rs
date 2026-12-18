@@ -176,6 +176,8 @@ impl<Z: Zfs> Daemon<Z> {
             &self.cfg.instance_profile,
         );
         cluster.start_in(&settings, self.start_timeout(), self.instance_scope(inst).as_ref()).await?;
+        // A new scope: its OOM kills count from zero, and the supervisor reports each one.
+        self.seen_oom_kills(&inst.name, Some(0));
 
         // Send a SCRAM verifier, not the password: the plaintext never reaches the server (or
         // its logs).
